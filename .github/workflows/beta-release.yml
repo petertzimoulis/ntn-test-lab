@@ -1,0 +1,132 @@
+name: Build Beta Apps
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            artifact_name: Neutrino-Test-Lab-macOS
+            archive_name: Neutrino-Test-Lab-macOS.zip
+          - os: windows-latest
+            artifact_name: Neutrino-Test-Lab-Windows
+            archive_name: Neutrino-Test-Lab-Windows.zip
+          - os: ubuntu-latest
+            artifact_name: Neutrino-Test-Lab-Linux
+            archive_name: Neutrino-Test-Lab-Linux.tar.gz
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Clean generated artifacts
+        shell: bash
+        run: |
+          rm -rf build dist
+          rm -rf outputs/confusion_matrices
+          find outputs/datasets -type d -name confusion_matrices -prune -exec rm -rf {} + 2>/dev/null || true
+
+      - name: Build desktop app
+        shell: bash
+        run: python build_app.py
+
+      - name: Package macOS app
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: ditto -c -k --sequesterRsrc --keepParent "dist/Neutrino Test Lab.app" "${{ matrix.archive_name }}"
+
+      - name: Package Windows app
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: Compress-Archive -Path "dist/Neutrino Test Lab" -DestinationPath "${{ matrix.archive_name }}" -Force
+
+      - name: Package Linux app
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: tar -C dist -czf "${{ matrix.archive_name }}" "Neutrino Test Lab"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.archive_name }}
+
+  publish-beta:
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download packaged artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+
+      - name: Build release manifest
+        id: app_meta
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from src.release_info import APP_NAME, APP_VERSION, DEFAULT_BETA_RELEASE_TAG
+
+          manifest = {
+              "app_name": APP_NAME,
+              "version": APP_VERSION,
+              "channel": "beta",
+              "tag": DEFAULT_BETA_RELEASE_TAG,
+              "commit": os.environ["GITHUB_SHA"],
+          }
+          Path("release-manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as handle:
+              handle.write(f"app_version={APP_VERSION}\n")
+              handle.write(f"release_name=Closed Beta {APP_VERSION}\n")
+          PY
+
+      - name: Write release notes
+        shell: bash
+        run: |
+          cat <<EOF > beta-release-notes.md
+          Automated beta build for version ${{ steps.app_meta.outputs.app_version }} from commit ${{ github.sha }}.
+
+          Included platforms:
+          - macOS
+          - Windows
+          - Linux
+
+          Triggered from the main branch on $(date -u +"%Y-%m-%d %H:%M:%S UTC").
+          EOF
+
+      - name: Publish rolling beta release
+        uses: ncipollo/release-action@v1
+        with:
+          allowUpdates: true
+          artifactErrorsFailBuild: true
+          artifacts: "release-manifest.json,release-assets/**/*.zip,release-assets/**/*.tar.gz"
+          bodyFile: beta-release-notes.md
+          name: ${{ steps.app_meta.outputs.release_name }}
+          prerelease: true
+          removeArtifacts: true
+          replacesArtifacts: true
+          tag: beta-latest
