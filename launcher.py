@@ -127,7 +127,6 @@ def main() -> None:
             raise RuntimeError("Timed out while starting the desktop app server.") from exc
 
     url = f"http://127.0.0.1:{port}"
-    icon_path = root / "assets" / "neutrino_icon.png"
     window = webview.create_window(
         APP_NAME,
         url,
@@ -135,7 +134,6 @@ def main() -> None:
         height=980,
         min_size=(1100, 760),
         background_color="#F4F8F7",
-        icon=str(icon_path) if icon_path.exists() else None,
         text_select=True,
     )
 

@@ -38,6 +38,7 @@ TRUTH_LABEL_CANDIDATES = [
 
 JOIN_COLUMN_TOKENS = ("subject", "event", "run", "file", "name", "id", "image", "location", "sim", "metadata")
 EXCLUDED_JOIN_TOKENS = ("interaction", "prediction", "confidence", "workflow", "classification", "annotation")
+SUPPORTED_INPUT_SUFFIXES = (".csv", ".xlsx", ".xls")
 
 
 def normalize_column_name(name: Any) -> str:
@@ -61,6 +62,17 @@ def read_table_header(path: Path) -> set[str]:
     return {normalize_column_name(column) for column in df.columns}
 
 
+def discover_candidate_input_paths(raw_dir: Path) -> list[Path]:
+    return sorted(
+        [
+            path
+            for path in raw_dir.rglob("*")
+            if path.is_file() and path.suffix.lower() in SUPPORTED_INPUT_SUFFIXES
+        ],
+        key=lambda path: (len(path.relative_to(raw_dir).parts), str(path.relative_to(raw_dir)).lower()),
+    )
+
+
 def score_file_role(path: Path, headers: set[str], role: str) -> int:
     name = path.name.lower()
     score = 0
@@ -68,6 +80,8 @@ def score_file_role(path: Path, headers: set[str], role: str) -> int:
     if role == "classifications":
         if {"annotations", "subject_ids"}.issubset(headers):
             score += 100
+        elif "annotations" in headers and any("subject" in header for header in headers):
+            score += 80
         if "classification" in name:
             score += 20
     elif role == "subjects":
@@ -87,6 +101,8 @@ def score_file_role(path: Path, headers: set[str], role: str) -> int:
     elif role == "truth":
         if "interaction_type" in headers:
             score += 150
+        if {"tracks", "cascades", "interaction_type"}.issubset(headers):
+            score += 40
         if {"interaction_type", "subject_id"}.issubset(headers):
             score += 35
         if "ntn_category" in headers:
@@ -98,7 +114,7 @@ def score_file_role(path: Path, headers: set[str], role: str) -> int:
 
 
 def discover_prepared_subject_table(raw_dir: Path) -> Path | None:
-    candidates = sorted(list(raw_dir.glob("*.xlsx")) + list(raw_dir.glob("*.xls")) + list(raw_dir.glob("*.csv")))
+    candidates = discover_candidate_input_paths(raw_dir)
     for path in candidates:
         try:
             headers = read_table_header(path)
@@ -110,9 +126,7 @@ def discover_prepared_subject_table(raw_dir: Path) -> Path | None:
 
 
 def discover_input_files(raw_dir: Path) -> InputFiles:
-    candidate_paths = sorted(
-        list(raw_dir.glob("*.csv")) + list(raw_dir.glob("*.xlsx")) + list(raw_dir.glob("*.xls"))
-    )
+    candidate_paths = discover_candidate_input_paths(raw_dir)
     if not candidate_paths:
         raise FileNotFoundError(
             "No CSV/XLSX input files were found in "
@@ -123,8 +137,6 @@ def discover_input_files(raw_dir: Path) -> InputFiles:
     for path in candidate_paths:
         headers = read_table_header(path)
         for role in ROLE_NAMES:
-            if role in {"truth", "subjects"} and path.suffix.lower() in {".xlsx", ".xls"}:
-                continue
             score = score_file_role(path, headers, role)
             if score <= 0:
                 continue
@@ -142,9 +154,14 @@ def discover_input_files(raw_dir: Path) -> InputFiles:
 
     missing_required = [role for role in ("classifications", "truth") if role not in best_matches]
     if missing_required:
+        visible_candidates = ", ".join(str(path.relative_to(raw_dir)) for path in candidate_paths[:8])
+        if len(candidate_paths) > 8:
+            visible_candidates += ", ..."
         raise FileNotFoundError(
             "Could not identify the required input files in "
-            f"{raw_dir}. Missing roles: {', '.join(missing_required)}."
+            f"{raw_dir}. Missing roles: {', '.join(missing_required)}. "
+            f"Found files: {visible_candidates}. "
+            "For 3.0-style imports, the minimum expected pair is a classifications export plus a truth/prepared subject table."
         )
 
     return InputFiles(

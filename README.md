@@ -180,10 +180,10 @@ Run against a custom raw-data folder:
 python3 -m src.run_analysis --raw-dir /path/to/raw_export_folder --dataset-name "4.0 pilot"
 ```
 
-Run the interactive app:
+Run the native desktop app from source:
 
 ```bash
-streamlit run app.py
+python3 native_app.py
 ```
 
 Build a local desktop app for your current platform:
@@ -200,13 +200,13 @@ Windows -> dist/Neutrino Test Lab/
 Linux   -> dist/Neutrino Test Lab/
 ```
 
-The desktop build launches as a native app window and packages the current `data/`, `outputs/`, and `src/` folders alongside the app runtime.
+The desktop build launches as a native Qt app window and packages the current `data/` and `outputs/` folders alongside the app runtime.
 
 Platform notes:
 
-- macOS builds use the Cocoa webview backend.
-- Windows builds use the WinForms webview backend. Test machines should have Microsoft Edge WebView2 Runtime available.
-- Linux builds use the Qt backend through `pywebview[qt]`.
+- macOS, Windows, and Linux builds all use the same PySide6 desktop shell.
+- The app runs fully local; it does not need a hosted web UI.
+- Linux packaging still needs the usual distro-level GUI libraries available on the target machine.
 
 ## GitHub beta hosting
 
@@ -215,10 +215,10 @@ This app is set up to work well with a GitHub-based beta flow:
 - keep the source on GitHub
 - let GitHub Actions build macOS, Windows, and Linux artifacts on pushes to `main`
 - publish a rolling prerelease tagged `beta-latest`
-- point testers to the in-app Beta Updates panel in `Settings & Exports`
+- point testers to the in-app `Updates` tab
 - let packaged desktop builds compare their installed version with the latest GitHub beta, download the right asset for the current OS, and install/relaunch from inside the app
 
-The workflow file lives at [.github/workflows/beta-release.yml](/Users/petertzimoulis/Documents/The Peter Tests/.github/workflows/beta-release.yml).
+The workflow file lives at [.github/workflows/beta-release.yml](/Users/petertzimoulis/Documents/ntn-test-lab/.github/workflows/beta-release.yml).
 
 Important note for a truly closed beta:
 

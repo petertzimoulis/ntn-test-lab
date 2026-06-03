@@ -3,7 +3,7 @@
 import sys
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules, copy_metadata
+from PyInstaller.utils.hooks import copy_metadata
 
 from src.release_info import APP_BUNDLE_ID, APP_NAME
 
@@ -20,59 +20,41 @@ elif IS_WINDOWS:
     icon_path = ROOT / "assets" / "neutrino.ico"
 
 datas = [
-    (str(ROOT / "app.py"), "."),
-    (str(ROOT / "data"), "data"),
-    (str(ROOT / "outputs"), "outputs"),
-    (str(ROOT / "src"), "src"),
+    (str(ROOT / "assets"), "assets"),
     (str(ROOT / "README.md"), "."),
 ]
+datas += copy_metadata("PySide6")
 
-datas += collect_data_files("streamlit")
-datas += collect_data_files("altair")
-datas += collect_data_files("webview")
-datas += copy_metadata("streamlit")
-datas += copy_metadata("altair")
-datas += copy_metadata("pywebview")
-
-hiddenimports = [
-    "altair.vegalite.v5",
-    "altair.vegalite.v5.api",
-    "streamlit.runtime.caching.storage.dummy_cache_storage",
-    "streamlit.runtime.caching.storage.in_memory_cache_storage_wrapper",
-    "streamlit.runtime.caching.storage.local_disk_cache_storage",
-    "streamlit.web.bootstrap",
-    "webview",
-]
-
-hiddenimports += collect_submodules("altair.vegalite.v5")
-hiddenimports += collect_submodules("streamlit.runtime.scriptrunner")
-
-if IS_MAC:
-    hiddenimports += ["webview.platforms.cocoa"]
-elif IS_WINDOWS:
-    hiddenimports += ["clr", "webview.platforms.edgechromium", "webview.platforms.winforms"]
-elif IS_LINUX:
-    hiddenimports += ["webview.platforms.qt"]
+hiddenimports = []
 
 excludes = [
+    "dask",
+    "h5py",
     "IPython",
+    "ipykernel",
+    "ipywidgets",
+    "jupyter",
+    "jupyter_client",
+    "jupyter_console",
+    "jupyter_core",
+    "jupyterlab",
+    "netCDF4",
+    "notebook",
+    "pyarrow",
     "pytest",
-    "qtpy",
+    "tensorboard",
+    "torch",
+    "torchaudio",
+    "torchvision",
     "sphinx",
+    "streamlit",
     "tkinter",
+    "webview",
+    "xarray",
 ]
 
-if not IS_LINUX:
-    excludes += [
-        "PyQt5",
-        "PyQt6",
-        "PySide2",
-        "PySide6",
-    ]
-
-
 a = Analysis(
-    ["launcher.py"],
+    ["native_app.py"],
     pathex=[str(ROOT)],
     binaries=[],
     datas=datas,

@@ -4,6 +4,5 @@ matplotlib
 scikit-learn
 openpyxl
 jupyter
-streamlit
-pywebview
 packaging
+PySide6

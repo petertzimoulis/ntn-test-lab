@@ -14,14 +14,6 @@ def run(command: list[str]) -> None:
     subprocess.run(command, cwd=ROOT, check=True)
 
 
-def pywebview_extra() -> str:
-    if sys.platform == "darwin":
-        return "pywebview[cocoa]"
-    if sys.platform == "win32":
-        return "pywebview[winforms]"
-    return "pywebview[qt]"
-
-
 def built_artifact_path() -> Path:
     if sys.platform == "darwin":
         return ROOT / "dist" / f"{APP_NAME}.app"
@@ -44,7 +36,7 @@ def maybe_codesign_macos_app(app_path: Path) -> None:
 
 def main() -> None:
     run([sys.executable, "-m", "pip", "install", "-r", "requirements.txt"])
-    run([sys.executable, "-m", "pip", "install", "pyinstaller", pywebview_extra()])
+    run([sys.executable, "-m", "pip", "install", "pyinstaller"])
     run([sys.executable, "scripts/generate_icon.py"])
     run([sys.executable, "-m", "PyInstaller", "--clean", "--noconfirm", "Neutrino Test Lab.spec"])
 
