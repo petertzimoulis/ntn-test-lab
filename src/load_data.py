@@ -7,6 +7,7 @@ from typing import Any
 
 import pandas as pd
 
+from .app_state import load_json_file, save_json_file
 from .parse_annotations import parse_jsonish, parse_subject_id
 
 
@@ -17,6 +18,28 @@ class InputFiles:
     subjects: Path | None = None
     workflows: Path | None = None
     prepared_subject_table: Path | None = None
+
+
+@dataclass(frozen=True)
+class InputMappingConfig:
+    classifications: str | None = None
+    truth: str | None = None
+    subjects: str | None = None
+    workflows: str | None = None
+    prepared_subject_table: str | None = None
+    classification_annotations_column: str | None = None
+    classification_subject_ids_column: str | None = None
+    truth_label_column: str | None = None
+    truth_subject_id_column: str | None = None
+    truth_track_value: str | None = None
+    truth_cascade_value: str | None = None
+
+
+@dataclass(frozen=True)
+class InputCandidateInfo:
+    relative_path: str
+    columns: list[str]
+    role_scores: dict[str, int]
 
 
 ROLE_NAMES = ("classifications", "subjects", "workflows", "truth")
@@ -36,9 +59,70 @@ TRUTH_LABEL_CANDIDATES = [
     "true_label",
 ]
 
+TRACK_COUNT_CANDIDATES = [
+    "tracks",
+    "track_votes",
+    "track vote count",
+    "track count",
+]
+
+CASCADE_COUNT_CANDIDATES = [
+    "cascades",
+    "cascade_votes",
+    "cascade vote count",
+    "cascade count",
+]
+
+TRACK_RATIO_CANDIDATES = [
+    "track ratio",
+    "track_ratio",
+]
+
 JOIN_COLUMN_TOKENS = ("subject", "event", "run", "file", "name", "id", "image", "location", "sim", "metadata")
 EXCLUDED_JOIN_TOKENS = ("interaction", "prediction", "confidence", "workflow", "classification", "annotation")
 SUPPORTED_INPUT_SUFFIXES = (".csv", ".xlsx", ".xls")
+
+
+def input_mapping_config_path(raw_dir: Path) -> Path:
+    return raw_dir.parent / "input_mapping.json"
+
+
+def load_input_mapping_config(raw_dir: Path) -> InputMappingConfig:
+    payload = load_json_file(input_mapping_config_path(raw_dir), {})
+    if not isinstance(payload, dict):
+        return InputMappingConfig()
+    return InputMappingConfig(
+        classifications=str(payload.get("classifications") or "") or None,
+        truth=str(payload.get("truth") or "") or None,
+        subjects=str(payload.get("subjects") or "") or None,
+        workflows=str(payload.get("workflows") or "") or None,
+        prepared_subject_table=str(payload.get("prepared_subject_table") or "") or None,
+        classification_annotations_column=str(payload.get("classification_annotations_column") or "") or None,
+        classification_subject_ids_column=str(payload.get("classification_subject_ids_column") or "") or None,
+        truth_label_column=str(payload.get("truth_label_column") or "") or None,
+        truth_subject_id_column=str(payload.get("truth_subject_id_column") or "") or None,
+        truth_track_value=str(payload.get("truth_track_value") or "") or None,
+        truth_cascade_value=str(payload.get("truth_cascade_value") or "") or None,
+    )
+
+
+def save_input_mapping_config(raw_dir: Path, config: InputMappingConfig) -> None:
+    save_json_file(
+        input_mapping_config_path(raw_dir),
+        {
+            "classifications": config.classifications or "",
+            "truth": config.truth or "",
+            "subjects": config.subjects or "",
+            "workflows": config.workflows or "",
+            "prepared_subject_table": config.prepared_subject_table or "",
+            "classification_annotations_column": config.classification_annotations_column or "",
+            "classification_subject_ids_column": config.classification_subject_ids_column or "",
+            "truth_label_column": config.truth_label_column or "",
+            "truth_subject_id_column": config.truth_subject_id_column or "",
+            "truth_track_value": config.truth_track_value or "",
+            "truth_cascade_value": config.truth_cascade_value or "",
+        },
+    )
 
 
 def normalize_column_name(name: Any) -> str:
@@ -62,6 +146,14 @@ def read_table_header(path: Path) -> set[str]:
     return {normalize_column_name(column) for column in df.columns}
 
 
+def read_table_columns(path: Path) -> list[str]:
+    if path.suffix.lower() in {".xlsx", ".xls"}:
+        df = pd.read_excel(path, nrows=0)
+    else:
+        df = pd.read_csv(path, nrows=0)
+    return [str(column) for column in df.columns]
+
+
 def discover_candidate_input_paths(raw_dir: Path) -> list[Path]:
     return sorted(
         [
@@ -71,6 +163,24 @@ def discover_candidate_input_paths(raw_dir: Path) -> list[Path]:
         ],
         key=lambda path: (len(path.relative_to(raw_dir).parts), str(path.relative_to(raw_dir)).lower()),
     )
+
+
+def list_input_candidates(raw_dir: Path) -> list[InputCandidateInfo]:
+    candidates: list[InputCandidateInfo] = []
+    for path in discover_candidate_input_paths(raw_dir):
+        try:
+            columns = read_table_columns(path)
+            headers = {normalize_column_name(column) for column in columns}
+        except Exception:
+            continue
+        candidates.append(
+            InputCandidateInfo(
+                relative_path=str(path.relative_to(raw_dir)),
+                columns=columns,
+                role_scores={role: score_file_role(path, headers, role) for role in ROLE_NAMES},
+            )
+        )
+    return candidates
 
 
 def score_file_role(path: Path, headers: set[str], role: str) -> int:
@@ -125,6 +235,17 @@ def discover_prepared_subject_table(raw_dir: Path) -> Path | None:
     return None
 
 
+def has_preaggregated_vote_summary_headers(headers: set[str]) -> bool:
+    return {"tracks", "cascades", "interaction_type"}.issubset(headers)
+
+
+def has_preaggregated_vote_summary_table(table: pd.DataFrame | None) -> bool:
+    if table is None or table.empty:
+        return False
+    headers = {normalize_column_name(column) for column in table.columns}
+    return has_preaggregated_vote_summary_headers(headers)
+
+
 def discover_input_files(raw_dir: Path) -> InputFiles:
     candidate_paths = discover_candidate_input_paths(raw_dir)
     if not candidate_paths:
@@ -132,6 +253,16 @@ def discover_input_files(raw_dir: Path) -> InputFiles:
             "No CSV/XLSX input files were found in "
             f"{raw_dir}. Put the project input files into this directory first."
         )
+
+    mapping_config = load_input_mapping_config(raw_dir)
+    configured_paths: dict[str, Path] = {}
+    for role in ("classifications", "truth", "subjects", "workflows", "prepared_subject_table"):
+        configured_relative = getattr(mapping_config, role, None)
+        if not configured_relative:
+            continue
+        configured_path = raw_dir / configured_relative
+        if configured_path.exists():
+            configured_paths[role] = configured_path
 
     best_matches: dict[str, tuple[int, Path]] = {}
     for path in candidate_paths:
@@ -152,16 +283,42 @@ def discover_input_files(raw_dir: Path) -> InputFiles:
         if prepared_subject_table is not None:
             best_matches["subjects"] = (1, prepared_subject_table)
 
+    for role, configured_path in configured_paths.items():
+        if role == "prepared_subject_table":
+            prepared_subject_table = configured_path
+            continue
+        best_matches[role] = (1000, configured_path)
+    if "truth" not in best_matches and prepared_subject_table is not None:
+        best_matches["truth"] = (1, prepared_subject_table)
+    if "subjects" not in best_matches and prepared_subject_table is not None:
+        best_matches["subjects"] = (1, prepared_subject_table)
+
+    summary_vote_ready = prepared_subject_table is not None and has_preaggregated_vote_summary_headers(
+        read_table_header(prepared_subject_table)
+    )
+    if "classifications" not in best_matches and summary_vote_ready and prepared_subject_table is not None:
+        best_matches["classifications"] = (1, prepared_subject_table)
+
     missing_required = [role for role in ("classifications", "truth") if role not in best_matches]
     if missing_required:
         visible_candidates = ", ".join(str(path.relative_to(raw_dir)) for path in candidate_paths[:8])
         if len(candidate_paths) > 8:
             visible_candidates += ", ..."
+        prepared_hint = ""
+        if "classifications" in missing_required and prepared_subject_table is not None:
+            prepared_hint = (
+                " The file "
+                f"'{prepared_subject_table.name}' looks like a prepared subject/truth table "
+                "(for example it has Tracks/Cascades/Interaction Type), not the raw classifications export. "
+                "You still need the classifications file with vote-level data, usually including columns like "
+                "'annotations' and a subject-id field."
+            )
         raise FileNotFoundError(
             "Could not identify the required input files in "
             f"{raw_dir}. Missing roles: {', '.join(missing_required)}. "
             f"Found files: {visible_candidates}. "
             "For 3.0-style imports, the minimum expected pair is a classifications export plus a truth/prepared subject table."
+            f"{prepared_hint}"
         )
 
     return InputFiles(
@@ -169,7 +326,7 @@ def discover_input_files(raw_dir: Path) -> InputFiles:
         truth=best_matches["truth"][1],
         subjects=best_matches.get("subjects", (0, None))[1],
         workflows=best_matches.get("workflows", (0, None))[1],
-        prepared_subject_table=discover_prepared_subject_table(raw_dir),
+        prepared_subject_table=configured_paths.get("prepared_subject_table") or discover_prepared_subject_table(raw_dir),
     )
 
 
@@ -409,16 +566,20 @@ def select_analysis_scope(
 def _prepare_truth_from_interaction_type(
     truth_df: pd.DataFrame,
     subjects_df: pd.DataFrame | None = None,
+    truth_label_column: str | None = None,
+    truth_subject_id_column: str | None = None,
+    truth_track_value: str | None = None,
+    truth_cascade_value: str | None = None,
 ) -> pd.DataFrame:
     truth = truth_df.copy()
-    interaction_column = find_column(truth, TRUTH_LABEL_CANDIDATES)
+    interaction_column = truth_label_column if truth_label_column in truth.columns else find_column(truth, TRUTH_LABEL_CANDIDATES)
     if interaction_column is None:
         raise ValueError(
             "Truth CSV is missing an 'Interaction Type' column. "
             "Expected a column like 'Interaction Type' or 'interaction_type'."
         )
 
-    subject_column = find_column(truth, SUBJECT_ID_CANDIDATES)
+    subject_column = truth_subject_id_column if truth_subject_id_column in truth.columns else find_column(truth, SUBJECT_ID_CANDIDATES)
     if subject_column is not None:
         truth["subject_id"] = truth[subject_column].apply(parse_subject_id).astype("Int64")
         truth["match_source"] = "direct_subject_id"
@@ -445,8 +606,38 @@ def _prepare_truth_from_interaction_type(
             "Truth CSV does not contain subject IDs directly, and no subjects CSV was available for crosswalking."
         )
 
-    truth["interaction_type"] = pd.to_numeric(truth[interaction_column], errors="coerce").astype("Int64")
-    truth["true_label"] = truth["interaction_type"].map({1: "Track", 2: "Cascade"})
+    raw_labels = truth[interaction_column]
+
+    custom_map: dict[str, str] = {}
+    if truth_track_value:
+        custom_map[normalize_column_name(truth_track_value)] = "Track"
+    if truth_cascade_value:
+        custom_map[normalize_column_name(truth_cascade_value)] = "Cascade"
+
+    def map_truth_label(value: Any) -> str | None:
+        if value is None or (isinstance(value, float) and pd.isna(value)):
+            return None
+        text = str(value).strip()
+        if not text:
+            return None
+        normalized = normalize_column_name(text)
+        if normalized in custom_map:
+            return custom_map[normalized]
+        numeric = pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
+        if pd.notna(numeric):
+            number = int(numeric)
+            if number == 1:
+                return "Track"
+            if number == 2:
+                return "Cascade"
+        if "track" in normalized:
+            return "Track"
+        if "cascade" in normalized:
+            return "Cascade"
+        return None
+
+    truth["true_label"] = raw_labels.apply(map_truth_label)
+    truth["interaction_type"] = truth["true_label"].map({"Track": 1, "Cascade": 2}).astype("Int64")
     return truth
 
 
@@ -497,9 +688,23 @@ def _prepare_truth_from_ntn_category(
     return merged
 
 
-def prepare_truth_labels(truth_df: pd.DataFrame, subjects_df: pd.DataFrame | None = None) -> pd.DataFrame:
-    if find_column(truth_df, TRUTH_LABEL_CANDIDATES) is not None:
-        prepared = _prepare_truth_from_interaction_type(truth_df, subjects_df)
+def prepare_truth_labels(
+    truth_df: pd.DataFrame,
+    subjects_df: pd.DataFrame | None = None,
+    truth_label_column: str | None = None,
+    truth_subject_id_column: str | None = None,
+    truth_track_value: str | None = None,
+    truth_cascade_value: str | None = None,
+) -> pd.DataFrame:
+    if (truth_label_column and truth_label_column in truth_df.columns) or find_column(truth_df, TRUTH_LABEL_CANDIDATES) is not None:
+        prepared = _prepare_truth_from_interaction_type(
+            truth_df,
+            subjects_df,
+            truth_label_column=truth_label_column,
+            truth_subject_id_column=truth_subject_id_column,
+            truth_track_value=truth_track_value,
+            truth_cascade_value=truth_cascade_value,
+        )
     elif find_column(truth_df, ["ntn_category"]) is not None:
         prepared = _prepare_truth_from_ntn_category(truth_df, subjects_df)
     else:
@@ -542,11 +747,87 @@ def merge_votes_with_truth(classifications_df: pd.DataFrame, truth_labels_df: pd
     return merged
 
 
+def prepare_preaggregated_vote_summary(
+    summary_df: pd.DataFrame,
+    truth_label_column: str | None = None,
+    truth_subject_id_column: str | None = None,
+    truth_track_value: str | None = None,
+    truth_cascade_value: str | None = None,
+) -> pd.DataFrame:
+    prepared_truth = prepare_truth_labels(
+        summary_df,
+        truth_label_column=truth_label_column,
+        truth_subject_id_column=truth_subject_id_column,
+        truth_track_value=truth_track_value,
+        truth_cascade_value=truth_cascade_value,
+    )
+    truth_columns = [column for column in ["subject_id", "true_label", "interaction_type", "true_multiclass_label"] if column in prepared_truth.columns]
+    truth_lookup = prepared_truth.loc[:, truth_columns].drop_duplicates("subject_id")
+
+    track_column = find_column(summary_df, TRACK_COUNT_CANDIDATES)
+    cascade_column = find_column(summary_df, CASCADE_COUNT_CANDIDATES)
+    if track_column is None or cascade_column is None:
+        raise ValueError("Summary vote export needs Track and Cascade count columns.")
+
+    ratio_column = find_column(summary_df, TRACK_RATIO_CANDIDATES)
+    subject_column = truth_subject_id_column if truth_subject_id_column in summary_df.columns else find_column(summary_df, SUBJECT_ID_CANDIDATES)
+    if subject_column is None:
+        raise ValueError("Summary vote export needs a subject-id column.")
+
+    summary = summary_df.copy()
+    summary["subject_id"] = summary[subject_column].apply(parse_subject_id).astype("Int64")
+    summary["track_votes"] = pd.to_numeric(summary[track_column], errors="coerce").fillna(0.0)
+    summary["cascade_votes"] = pd.to_numeric(summary[cascade_column], errors="coerce").fillna(0.0)
+    summary["total_votes"] = summary["track_votes"] + summary["cascade_votes"]
+    computed_track_ratio = summary["track_votes"] / summary["total_votes"].replace({0: pd.NA})
+    if ratio_column is not None:
+        summary["track_ratio"] = pd.to_numeric(summary[ratio_column], errors="coerce").fillna(computed_track_ratio)
+    else:
+        summary["track_ratio"] = computed_track_ratio
+    summary["cascade_ratio"] = 1 - summary["track_ratio"]
+    summary["vote_margin"] = (
+        (summary["track_votes"] - summary["cascade_votes"]).abs()
+        / summary["total_votes"].replace({0: pd.NA})
+    )
+    summary["majority_vote_prediction"] = pd.Series(
+        [
+            "Track" if track > cascade else "Cascade" if cascade > track else pd.NA
+            for track, cascade in zip(summary["track_votes"], summary["cascade_votes"], strict=False)
+        ],
+        index=summary.index,
+        dtype=object,
+    )
+    summary["weighted_track_score"] = summary["track_votes"]
+    summary["weighted_cascade_score"] = summary["cascade_votes"]
+    summary["weighted_prediction"] = summary["majority_vote_prediction"]
+    summary["confidence_weighted_track_score"] = summary["track_votes"]
+    summary["confidence_weighted_cascade_score"] = summary["cascade_votes"]
+    summary["confidence_weighted_prediction"] = summary["majority_vote_prediction"]
+    summary["raw_total_votes"] = summary["total_votes"].astype(int)
+    summary["skimming_votes"] = 0
+    summary["ignored_votes"] = 0
+    summary["through_going_track_votes"] = summary["track_votes"].astype(int)
+    summary["starting_track_votes"] = 0
+    summary["stopping_track_votes"] = 0
+    summary["track_like_total_votes"] = summary["track_votes"].astype(int)
+    summary["track_subtype_entropy"] = pd.NA
+    summary["max_track_subtype_share"] = pd.NA
+    summary["mean_confidence_weight"] = pd.NA
+    summary["mean_track_confidence_weight"] = pd.NA
+    summary = summary.merge(truth_lookup, on="subject_id", how="left")
+    summary["has_truth_label"] = summary["true_label"].notna()
+    return summary
+
+
 def choose_truth_labels(
     primary_truth_df: pd.DataFrame,
     parsed_votes_df: pd.DataFrame,
     subjects_df: pd.DataFrame | None = None,
     prepared_subject_table_df: pd.DataFrame | None = None,
+    truth_label_column: str | None = None,
+    truth_subject_id_column: str | None = None,
+    truth_track_value: str | None = None,
+    truth_cascade_value: str | None = None,
 ) -> pd.DataFrame:
     parsed_subject_ids = set(
         pd.to_numeric(parsed_votes_df.get("subject_id"), errors="coerce").dropna().astype(int).tolist()
@@ -562,7 +843,16 @@ def choose_truth_labels(
         if truth_df is None:
             continue
         try:
-            truth_labels = prepare_truth_labels(truth_df, helper_subjects)
+            use_label_override = truth_label_column if source_name == "primary_truth_table" else None
+            use_subject_override = truth_subject_id_column if source_name == "primary_truth_table" else None
+            truth_labels = prepare_truth_labels(
+                truth_df,
+                helper_subjects,
+                truth_label_column=use_label_override,
+                truth_subject_id_column=use_subject_override,
+                truth_track_value=truth_track_value if source_name == "primary_truth_table" else None,
+                truth_cascade_value=truth_cascade_value if source_name == "primary_truth_table" else None,
+            )
         except Exception:
             continue
 

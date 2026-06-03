@@ -1719,6 +1719,105 @@ def run_all_methods(votes_with_truth: pd.DataFrame) -> dict[str, pd.DataFrame]:
     }
 
 
+def run_summary_export_methods(summary_subject_votes: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    summaries: list[dict[str, object]] = []
+    prediction_frames: list[pd.DataFrame] = []
+    margin_bins: list[pd.DataFrame] = []
+    subject_vote_tables: list[pd.DataFrame] = []
+
+    for mapping_type in ("strict", "broad"):
+        subject_votes = summary_subject_votes.copy()
+        subject_votes["mapping_type"] = mapping_type
+        subject_vote_tables.append(subject_votes.assign(table_type="full_votes"))
+
+        total_vote_sum = float(subject_votes["total_votes"].sum())
+        global_track_prior = float(subject_votes["track_votes"].sum()) / total_vote_sum if total_vote_sum > 0 else 0.5
+
+        majority_summary, majority_predictions = _evaluate_subject_table(
+            subject_df=subject_votes,
+            prediction=subject_votes["majority_vote_prediction"],
+            method_name="Summary Export Majority Vote",
+            mapping_type=mapping_type,
+            threshold=np.nan,
+            notes=(
+                "Uses the per-video Track and Cascade counts already bundled in the summary export. "
+                "This mode does not reconstruct individual user votes."
+            ),
+            subset_group="full_dataset",
+            method_family="Summary Export Majority Vote",
+            track_score=subject_votes["track_votes"],
+            cascade_score=subject_votes["cascade_votes"],
+        )
+        summaries.append(majority_summary)
+        prediction_frames.append(majority_predictions)
+
+        threshold_start = len(summaries)
+        _append_threshold_family(
+            summaries=summaries,
+            prediction_frames=prediction_frames,
+            subject_votes=subject_votes,
+            mapping_type=mapping_type,
+            method_name="Summary Export Track Ratio Threshold",
+            method_family="Summary Export Track Ratio Threshold",
+            notes=(
+                "Sweeps thresholds over the pre-aggregated Track Ratio in the summary export. "
+                "Raw per-user classifications are not required."
+            ),
+            subset_group="full_dataset",
+        )
+
+        bayes_start = len(summaries)
+        _append_bayesian_threshold_family(
+            summaries=summaries,
+            prediction_frames=prediction_frames,
+            subject_votes=subject_votes,
+            mapping_type=mapping_type,
+            global_track_prior=global_track_prior,
+        )
+        for index in range(bayes_start, len(summaries)):
+            summaries[index]["method_name"] = "Summary Export Bayesian-Smoothed Track Ratio"
+            summaries[index]["method_family"] = "Summary Export Bayesian-Smoothed Track Ratio"
+            summaries[index]["notes"] = (
+                "Bayesian smoothing applied directly to the per-video Track/Cascade counts in the summary export."
+            )
+        for frame_index in range(bayes_start, len(prediction_frames)):
+            prediction_frames[frame_index]["method_name"] = "Summary Export Bayesian-Smoothed Track Ratio"
+            prediction_frames[frame_index]["method_family"] = "Summary Export Bayesian-Smoothed Track Ratio"
+            prediction_frames[frame_index]["notes"] = (
+                "Bayesian smoothing applied directly to the per-video Track/Cascade counts in the summary export."
+            )
+
+        margin_bins.append(_margin_bin_table(subject_votes, mapping_type))
+
+    method_comparison = pd.DataFrame(summaries)
+    subject_level_predictions = pd.concat(prediction_frames, ignore_index=True, sort=False) if prediction_frames else pd.DataFrame()
+    confidence_results = pd.DataFrame(
+        columns=["analysis_type", "mapping_type", "confidence_level", "votes_counted", "correct_votes", "accuracy"]
+    )
+    bin_results = pd.concat(margin_bins, ignore_index=True, sort=False) if margin_bins else pd.DataFrame()
+    threshold_results = method_comparison[method_comparison["threshold"].notna()].copy() if not method_comparison.empty else pd.DataFrame()
+    subject_vote_table = pd.concat(subject_vote_tables, ignore_index=True, sort=False) if subject_vote_tables else pd.DataFrame()
+
+    return {
+        "method_comparison": method_comparison,
+        "subject_level_predictions": subject_level_predictions,
+        "user_reliability_scores": pd.DataFrame(
+            columns=["user_identifier", "total_votes", "correct_votes", "accuracy", "smoothed_accuracy"]
+        ),
+        "threshold_results": threshold_results,
+        "confidence_results": confidence_results,
+        "bin_results": bin_results,
+        "subject_vote_table": subject_vote_table,
+        "behavior_flagged_votes": summary_subject_votes.copy(),
+        "christy_genuine_user_scores": pd.DataFrame(
+            columns=["user_identifier", "genuine_user_score", "total_votes", "correct_votes"]
+        ),
+        "gold_medal_literature_diagnostics": pd.DataFrame(
+            columns=["diagnostic_name", "diagnostic_value", "notes"]
+        ),
+    }
+
+
 def _multiclass_prediction_frame(
     prediction_df: pd.DataFrame,
     prediction_column: str,

@@ -14,6 +14,8 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
@@ -44,6 +46,7 @@ from PySide6.QtWidgets import (
 
 from src.app_state import ROOT, SETTINGS_FILE, ensure_state_dirs, load_json_file, save_json_file
 from src.catalog_loader import CatalogBundle, load_catalog
+from src.load_data import InputMappingConfig, list_input_candidates, load_input_mapping_config, save_input_mapping_config
 from src.release_info import APP_NAME, APP_VERSION, DEFAULT_BETA_RELEASE_TAG, DEFAULT_GITHUB_REPO
 from src.run_analysis import run_analysis_for_workspace
 from src.update_manager import (
@@ -57,6 +60,7 @@ from src.update_manager import (
 from src.visualization_studio import figure_to_png_bytes, to_numeric_series
 from src.visualization_tab import VisualizationStudioWidget
 from src.workspace_registry import (
+    add_files_to_workspace_raw,
     choose_default_dataset_key,
     dataset_has_results,
     dataset_status,
@@ -122,6 +126,20 @@ RESULT_FILTER_EXCLUDED = {
     "recommended_reason",
     "warning_flag",
 }
+
+RESULT_STARTER_FAMILY_PRIORITY = [
+    ("Best Overall", "Meta Analysis"),
+    ("Track Ratio Sweep", "Summary Export Track Ratio Threshold"),
+    ("Bayesian Sweep", "Summary Export Bayesian-Smoothed Track Ratio"),
+    ("Majority Vote", "Summary Export Majority Vote"),
+]
+
+RESULT_QUICK_FILTER_PRESETS = [
+    ("Broad only", "mapping_type", "equals", "broad"),
+    ("Strict only", "mapping_type", "equals", "strict"),
+    ("Threshold >= 0.50", "threshold", ">=", "0.50"),
+    ("Balanced acc >= 0.55", "balanced_accuracy", ">=", "0.55"),
+]
 
 CUSTOM_FILTER_OPERATORS = [
     "contains",
@@ -311,6 +329,14 @@ class ResultCustomFilterRow(QWidget):
         if current_column and current_column in columns:
             self.column_combo.setCurrentText(current_column)
 
+    def configure(self, column: str, operator: str, value: str = "") -> None:
+        if column:
+            self.set_columns([self.column_combo.itemText(index) for index in range(self.column_combo.count())], current=column)
+        if operator in CUSTOM_FILTER_OPERATORS:
+            self.operator_combo.setCurrentText(operator)
+        self.value_input.setText(value)
+        self._sync_value_state()
+
     def snapshot(self) -> dict[str, str]:
         return {
             "column": self.column_combo.currentText().strip(),
@@ -323,6 +349,330 @@ class ResultCustomFilterRow(QWidget):
         if operator in {"is empty", "is not empty"}:
             return bool(self.column_combo.currentText().strip())
         return bool(self.column_combo.currentText().strip() and self.value_input.text().strip())
+
+
+class DatasetSetupDialog(QDialog):
+    def __init__(self, workspace: Any, error_text: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.workspace = workspace
+        self.error_text = error_text.strip()
+        self.candidates = list_input_candidates(workspace.raw_dir)
+        self.saved_mapping = load_input_mapping_config(workspace.raw_dir)
+        self.candidate_map = {candidate.relative_path: candidate for candidate in self.candidates}
+
+        self.setWindowTitle("Dataset setup")
+        self.setModal(True)
+        self.resize(980, 760)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(12)
+
+        intro = QLabel(
+            "The app tried to identify the dataset files automatically. "
+            "If a file or column was missed, map it here and future runs will reuse these choices."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        if self.error_text:
+            error_box = QTextEdit()
+            error_box.setReadOnly(True)
+            error_box.setPlainText(self.error_text)
+            error_box.setMinimumHeight(90)
+            error_box.setMaximumHeight(120)
+            layout.addWidget(error_box)
+
+        file_group = QGroupBox("File roles")
+        file_group_layout = QVBoxLayout(file_group)
+        file_form = QFormLayout()
+        self.classifications_file_combo = self._build_file_combo("classifications")
+        self.truth_file_combo = self._build_file_combo("truth")
+        self.subjects_file_combo = self._build_file_combo("subjects", optional=True)
+        self.workflows_file_combo = self._build_file_combo("workflows", optional=True)
+        file_form.addRow("Classifications file", self.classifications_file_combo)
+        file_form.addRow("Truth/prepared table", self.truth_file_combo)
+        file_form.addRow("Subjects file", self.subjects_file_combo)
+        file_form.addRow("Workflows file", self.workflows_file_combo)
+        file_group_layout.addLayout(file_form)
+        add_files_row = QHBoxLayout()
+        add_files_button = QPushButton("Add missing files…")
+        add_files_button.clicked.connect(self.add_missing_files)
+        add_files_row.addWidget(add_files_button)
+        add_files_row.addStretch(1)
+        file_group_layout.addLayout(add_files_row)
+        layout.addWidget(file_group)
+
+        column_group = QGroupBox("Column mapping")
+        column_form = QFormLayout(column_group)
+        self.annotations_column_combo = QComboBox()
+        self.classification_subject_column_combo = QComboBox()
+        self.truth_label_column_combo = QComboBox()
+        self.truth_subject_column_combo = QComboBox()
+        column_form.addRow("Annotations column", self.annotations_column_combo)
+        column_form.addRow("Classification subject-id column", self.classification_subject_column_combo)
+        column_form.addRow("Truth label column", self.truth_label_column_combo)
+        column_form.addRow("Truth subject-id column", self.truth_subject_column_combo)
+        layout.addWidget(column_group)
+
+        preview_group = QGroupBox("File preview")
+        preview_layout = QVBoxLayout(preview_group)
+        preview_controls = QHBoxLayout()
+        preview_controls.addWidget(QLabel("Preview"))
+        self.preview_role_combo = QComboBox()
+        self.preview_role_combo.addItem("Classifications file", "classifications")
+        self.preview_role_combo.addItem("Truth/prepared table", "truth")
+        self.preview_role_combo.addItem("Subjects file", "subjects")
+        self.preview_role_combo.addItem("Workflows file", "workflows")
+        self.preview_role_combo.currentIndexChanged.connect(self.refresh_preview_table)
+        preview_controls.addWidget(self.preview_role_combo)
+        preview_controls.addStretch(1)
+        preview_layout.addLayout(preview_controls)
+
+        self.preview_columns_label = QLabel("Columns: none")
+        self.preview_columns_label.setWordWrap(True)
+        preview_layout.addWidget(self.preview_columns_label)
+
+        self.preview_table = QTableWidget(0, 0)
+        self.preview_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.preview_table.setSelectionMode(QTableWidget.NoSelection)
+        self.preview_table.verticalHeader().setVisible(False)
+        self.preview_table.setMinimumHeight(180)
+        preview_layout.addWidget(self.preview_table)
+        layout.addWidget(preview_group, stretch=1)
+
+        category_group = QGroupBox("Optional truth-category override")
+        category_form = QFormLayout(category_group)
+        self.track_value_input = QLineEdit(self.saved_mapping.truth_track_value or "")
+        self.cascade_value_input = QLineEdit(self.saved_mapping.truth_cascade_value or "")
+        self.track_value_input.setPlaceholderText("Example: Track or 1")
+        self.cascade_value_input.setPlaceholderText("Example: Cascade or 2")
+        category_form.addRow("Track value", self.track_value_input)
+        category_form.addRow("Cascade value", self.cascade_value_input)
+        layout.addWidget(category_group)
+
+        note = QLabel(
+            f"Dataset raw folder: {workspace.raw_dir}\n"
+            "If the classifications export is genuinely missing, add it to this folder first."
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+        button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        button_box.button(QDialogButtonBox.Ok).setText("Save and retry")
+        button_box.accepted.connect(self.accept)
+        button_box.rejected.connect(self.reject)
+        layout.addWidget(button_box)
+
+        self.classifications_file_combo.currentIndexChanged.connect(self.refresh_column_options)
+        self.truth_file_combo.currentIndexChanged.connect(self.refresh_column_options)
+        self.subjects_file_combo.currentIndexChanged.connect(self.refresh_preview_table)
+        self.workflows_file_combo.currentIndexChanged.connect(self.refresh_preview_table)
+        self.refresh_column_options()
+
+    def _build_file_combo(self, role: str, optional: bool = False) -> QComboBox:
+        combo = QComboBox()
+        combo.addItem("(auto-detect)" if optional else "(choose or use auto-detect)", "")
+        for candidate in self.candidates:
+            combo.addItem(candidate.relative_path, candidate.relative_path)
+        preferred = getattr(self.saved_mapping, role, None) or self._best_candidate_path(role)
+        if preferred:
+            index = combo.findData(preferred)
+            if index >= 0:
+                combo.setCurrentIndex(index)
+        return combo
+
+    def _best_candidate_path(self, role: str) -> str:
+        best_path = ""
+        best_score = 0
+        for candidate in self.candidates:
+            score = candidate.role_scores.get(role, 0)
+            if score > best_score:
+                best_score = score
+                best_path = candidate.relative_path
+        return best_path
+
+    def _columns_for_file(self, relative_path: str) -> list[str]:
+        candidate = self.candidate_map.get(relative_path)
+        return candidate.columns if candidate is not None else []
+
+    def _set_column_combo(self, combo: QComboBox, columns: list[str], current: str | None) -> None:
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("(auto-detect)", "")
+        for column in columns:
+            combo.addItem(column, column)
+        if current:
+            index = combo.findData(current)
+            if index >= 0:
+                combo.setCurrentIndex(index)
+        combo.blockSignals(False)
+
+    def _combo_for_role(self, role: str) -> QComboBox:
+        combo_map = {
+            "classifications": self.classifications_file_combo,
+            "truth": self.truth_file_combo,
+            "subjects": self.subjects_file_combo,
+            "workflows": self.workflows_file_combo,
+        }
+        return combo_map[role]
+
+    def _preview_dataframe(self, relative_path: str) -> pd.DataFrame:
+        if not relative_path:
+            return pd.DataFrame()
+        path = self.workspace.raw_dir / relative_path
+        try:
+            if path.suffix.lower() in {".xlsx", ".xls"}:
+                return pd.read_excel(path, nrows=8)
+            return pd.read_csv(path, nrows=8, low_memory=False)
+        except Exception:
+            return pd.DataFrame()
+
+    def refresh_preview_table(self) -> None:
+        role = str(self.preview_role_combo.currentData() or "classifications")
+        relative_path = self._selected_data(self._combo_for_role(role)) or ""
+        candidate = self.candidate_map.get(relative_path)
+        columns = candidate.columns if candidate is not None else []
+        if columns:
+            self.preview_columns_label.setText("Columns: " + ", ".join(columns))
+        else:
+            self.preview_columns_label.setText("Columns: none")
+
+        frame = self._preview_dataframe(relative_path)
+        if frame.empty:
+            self.preview_table.clear()
+            self.preview_table.setRowCount(0)
+            self.preview_table.setColumnCount(0)
+            return
+
+        display_frame = frame.fillna("").astype(str)
+        self.preview_table.clear()
+        self.preview_table.setColumnCount(len(display_frame.columns))
+        self.preview_table.setRowCount(len(display_frame.index))
+        self.preview_table.setHorizontalHeaderLabels([str(column) for column in display_frame.columns])
+        for row_index, row in enumerate(display_frame.itertuples(index=False)):
+            for column_index, value in enumerate(row):
+                self.preview_table.setItem(row_index, column_index, QTableWidgetItem(str(value)))
+        self.preview_table.resizeColumnsToContents()
+        header = self.preview_table.horizontalHeader()
+        if header is not None:
+            header.setStretchLastSection(True)
+
+    def reload_candidates(self) -> None:
+        self.candidates = list_input_candidates(self.workspace.raw_dir)
+        self.candidate_map = {candidate.relative_path: candidate for candidate in self.candidates}
+
+    def refresh_file_options(self) -> None:
+        current_values = {
+            "classifications": self._selected_data(self.classifications_file_combo),
+            "truth": self._selected_data(self.truth_file_combo),
+            "subjects": self._selected_data(self.subjects_file_combo),
+            "workflows": self._selected_data(self.workflows_file_combo),
+        }
+        for role, combo, optional in [
+            ("classifications", self.classifications_file_combo, False),
+            ("truth", self.truth_file_combo, False),
+            ("subjects", self.subjects_file_combo, True),
+            ("workflows", self.workflows_file_combo, True),
+        ]:
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItem("(auto-detect)" if optional else "(choose or use auto-detect)", "")
+            for candidate in self.candidates:
+                combo.addItem(candidate.relative_path, candidate.relative_path)
+            preferred = current_values.get(role) or getattr(self.saved_mapping, role, None) or self._best_candidate_path(role)
+            if preferred:
+                index = combo.findData(preferred)
+                if index >= 0:
+                    combo.setCurrentIndex(index)
+            combo.blockSignals(False)
+        self.refresh_column_options()
+        self.refresh_preview_table()
+
+    def add_missing_files(self) -> None:
+        file_names, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Add missing dataset files",
+            "",
+            "Dataset files (*.csv *.xlsx *.xls)",
+        )
+        if not file_names:
+            return
+        copied = add_files_to_workspace_raw(self.workspace, [Path(path) for path in file_names])
+        if not copied:
+            QMessageBox.information(self, "No files added", "Choose one or more CSV or Excel files to add.")
+            return
+        self.reload_candidates()
+        self.refresh_file_options()
+        QMessageBox.information(
+            self,
+            "Files added",
+            "Added these files to the dataset:\n\n" + "\n".join(copied[:10]) + ("\n..." if len(copied) > 10 else ""),
+        )
+
+    def refresh_column_options(self) -> None:
+        classification_path = self.classifications_file_combo.currentData() or ""
+        truth_path = self.truth_file_combo.currentData() or ""
+        self._set_column_combo(
+            self.annotations_column_combo,
+            self._columns_for_file(classification_path),
+            self.saved_mapping.classification_annotations_column,
+        )
+        self._set_column_combo(
+            self.classification_subject_column_combo,
+            self._columns_for_file(classification_path),
+            self.saved_mapping.classification_subject_ids_column,
+        )
+        self._set_column_combo(
+            self.truth_label_column_combo,
+            self._columns_for_file(truth_path),
+            self.saved_mapping.truth_label_column,
+        )
+        self._set_column_combo(
+            self.truth_subject_column_combo,
+            self._columns_for_file(truth_path),
+            self.saved_mapping.truth_subject_id_column,
+        )
+        self.refresh_preview_table()
+
+    def _selected_data(self, combo: QComboBox) -> str | None:
+        value = combo.currentData()
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        return None
+
+    def build_mapping(self) -> InputMappingConfig:
+        return InputMappingConfig(
+            classifications=self._selected_data(self.classifications_file_combo),
+            truth=self._selected_data(self.truth_file_combo),
+            subjects=self._selected_data(self.subjects_file_combo),
+            workflows=self._selected_data(self.workflows_file_combo),
+            prepared_subject_table=None,
+            classification_annotations_column=self._selected_data(self.annotations_column_combo),
+            classification_subject_ids_column=self._selected_data(self.classification_subject_column_combo),
+            truth_label_column=self._selected_data(self.truth_label_column_combo),
+            truth_subject_id_column=self._selected_data(self.truth_subject_column_combo),
+            truth_track_value=self.track_value_input.text().strip() or None,
+            truth_cascade_value=self.cascade_value_input.text().strip() or None,
+        )
+
+    def accept(self) -> None:
+        mapping = self.build_mapping()
+        if mapping.classifications is None and not self._best_candidate_path("classifications"):
+            QMessageBox.information(
+                self,
+                "Classifications file needed",
+                "This dataset still needs the raw classifications export. Add or choose that file before retrying.",
+            )
+            return
+        if mapping.truth is None and not self._best_candidate_path("truth"):
+            QMessageBox.information(
+                self,
+                "Truth file needed",
+                "Choose the truth/prepared subject table before retrying analysis.",
+            )
+            return
+        save_input_mapping_config(self.workspace.raw_dir, mapping)
+        super().accept()
 
 
 class AnalysisWorker(QObject):
@@ -381,7 +731,7 @@ class MainWindow(QMainWindow):
         self.load_results_for_current_workspace()
 
         if self.check_updates_box.isChecked():
-            QTimer.singleShot(250, self.check_for_updates)
+            QTimer.singleShot(250, self.check_for_updates_on_launch)
 
     def load_settings(self) -> dict[str, object]:
         saved = load_json_file(SETTINGS_FILE, {})
@@ -443,13 +793,17 @@ class MainWindow(QMainWindow):
         self.run_button.clicked.connect(self.run_analysis)
         controls_layout.addWidget(self.run_button, 1, 1)
 
+        setup_button = QPushButton("Dataset setup")
+        setup_button.clicked.connect(self.configure_current_dataset)
+        controls_layout.addWidget(setup_button, 1, 2)
+
         refresh_button = QPushButton("Refresh")
         refresh_button.clicked.connect(self.refresh_workspaces)
-        controls_layout.addWidget(refresh_button, 1, 2)
+        controls_layout.addWidget(refresh_button, 1, 3)
 
         self.results_button = QPushButton("Open results")
         self.results_button.clicked.connect(self.open_results_tab)
-        controls_layout.addWidget(self.results_button, 1, 3)
+        controls_layout.addWidget(self.results_button, 1, 4)
 
         layout.addWidget(controls)
         return panel
@@ -567,6 +921,32 @@ class MainWindow(QMainWindow):
         )
         filter_help.setWordWrap(True)
         filter_layout.addWidget(filter_help)
+
+        starter_label = QLabel("Suggested starters")
+        starter_font = starter_label.font()
+        starter_font.setBold(True)
+        starter_label.setFont(starter_font)
+        filter_layout.addWidget(starter_label)
+
+        self.results_starter_button_container = QWidget()
+        self.results_starter_button_layout = QGridLayout(self.results_starter_button_container)
+        self.results_starter_button_layout.setContentsMargins(0, 0, 0, 0)
+        self.results_starter_button_layout.setHorizontalSpacing(8)
+        self.results_starter_button_layout.setVerticalSpacing(8)
+        filter_layout.addWidget(self.results_starter_button_container)
+
+        quick_filter_label = QLabel("Quick filters")
+        quick_filter_font = quick_filter_label.font()
+        quick_filter_font.setBold(True)
+        quick_filter_label.setFont(quick_filter_font)
+        filter_layout.addWidget(quick_filter_label)
+
+        self.results_quick_filter_container = QWidget()
+        self.results_quick_filter_layout = QGridLayout(self.results_quick_filter_container)
+        self.results_quick_filter_layout.setContentsMargins(0, 0, 0, 0)
+        self.results_quick_filter_layout.setHorizontalSpacing(8)
+        self.results_quick_filter_layout.setVerticalSpacing(8)
+        filter_layout.addWidget(self.results_quick_filter_container)
 
         filter_button_row = QHBoxLayout()
         add_filter_button = QPushButton("Add filter")
@@ -905,6 +1285,10 @@ class MainWindow(QMainWindow):
             self.results_family_combo.clear()
             self.results_plot_x_combo.clear()
             self.results_group_combo.clear()
+            self.clear_widget_layout(self.results_starter_button_layout)
+            self.clear_widget_layout(self.results_quick_filter_layout)
+            self.results_starter_button_layout.addWidget(QLabel("Run analysis first, then starter test families will appear here."), 0, 0)
+            self.results_quick_filter_layout.addWidget(QLabel("Common one-click filters will appear here when the current table supports them."), 0, 0)
             self.clear_custom_result_filters()
             self.clear_results_filter_widgets()
             self.results_model.set_frame(pd.DataFrame())
@@ -945,6 +1329,7 @@ class MainWindow(QMainWindow):
         self.results_source_combo.setCurrentIndex(0)
         self.clear_custom_result_filters()
         self.refresh_results_filters()
+        self.refresh_results_table()
         self.visualization_widget.set_workspace(workspace, self.catalog_bundle)
 
     def active_result_source_key(self) -> str:
@@ -967,6 +1352,8 @@ class MainWindow(QMainWindow):
             base_subset = self.base_filtered_results_frame()
             self.populate_results_filter_widgets(base_subset)
             self.populate_results_plot_options(base_subset if not base_subset.empty else frame)
+            self.populate_result_starter_buttons(frame)
+            self.populate_result_quick_filter_buttons(frame)
         finally:
             self._refreshing_results_filters = False
         self.schedule_results_refresh()
@@ -1012,6 +1399,101 @@ class MainWindow(QMainWindow):
         ordered = [column for column in priority if column in columns]
         remainder = sorted(column for column in columns if column not in ordered)
         return ordered + remainder
+
+    def clear_widget_layout(self, layout) -> None:
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+    def suggested_result_family_presets(self, frame: pd.DataFrame) -> list[tuple[str, str]]:
+        if "method_family" not in frame.columns:
+            return []
+        available = {
+            family
+            for family in frame["method_family"].dropna().astype(str).unique().tolist()
+            if family.strip()
+        }
+        presets: list[tuple[str, str]] = []
+        for label, family in RESULT_STARTER_FAMILY_PRIORITY:
+            if family in available:
+                presets.append((label, family))
+                available.discard(family)
+        for family in sorted(available):
+            presets.append((family, family))
+            if len(presets) >= 6:
+                break
+        return presets
+
+    def available_quick_filter_presets(self, frame: pd.DataFrame) -> list[tuple[str, str, str, str]]:
+        available: list[tuple[str, str, str, str]] = []
+        for label, column, operator, value in RESULT_QUICK_FILTER_PRESETS:
+            if column in frame.columns:
+                available.append((label, column, operator, value))
+        return available
+
+    def populate_result_starter_buttons(self, frame: pd.DataFrame) -> None:
+        self.clear_widget_layout(self.results_starter_button_layout)
+        presets = self.suggested_result_family_presets(frame)
+        if not presets:
+            empty_label = QLabel("Run analysis first, then starter test families will appear here.")
+            empty_label.setWordWrap(True)
+            self.results_starter_button_layout.addWidget(empty_label, 0, 0)
+            return
+        for index, (label, family) in enumerate(presets):
+            button = QPushButton(label)
+            button.clicked.connect(lambda _checked=False, family_name=family: self.apply_result_family_preset(family_name))
+            row = index // 3
+            column = index % 3
+            self.results_starter_button_layout.addWidget(button, row, column)
+
+    def populate_result_quick_filter_buttons(self, frame: pd.DataFrame) -> None:
+        self.clear_widget_layout(self.results_quick_filter_layout)
+        presets = self.available_quick_filter_presets(frame)
+        if not presets:
+            empty_label = QLabel("Common one-click filters will appear here when the current table supports them.")
+            empty_label.setWordWrap(True)
+            self.results_quick_filter_layout.addWidget(empty_label, 0, 0)
+            return
+        for index, (label, column, operator, value) in enumerate(presets):
+            button = QPushButton(label)
+            button.clicked.connect(
+                lambda _checked=False, column_name=column, op=operator, raw_value=value: self.append_custom_result_filter(
+                    column_name,
+                    op,
+                    raw_value,
+                )
+            )
+            row = index // 3
+            layout_column = index % 3
+            self.results_quick_filter_layout.addWidget(button, row, layout_column)
+
+    def apply_result_family_preset(self, family_name: str) -> None:
+        if not family_name:
+            return
+        source_index = self.results_source_combo.findData("catalog")
+        if source_index >= 0 and self.results_source_combo.currentIndex() != source_index:
+            self.results_source_combo.setCurrentIndex(source_index)
+        if self.results_family_combo.findText(family_name) >= 0:
+            self.results_family_combo.setCurrentText(family_name)
+            self.refresh_results_table()
+        self.statusBar().showMessage(f"Loaded starter family: {family_name}", 3000)
+
+    def append_custom_result_filter(self, column: str, operator: str, value: str = "") -> None:
+        available_columns = self.result_filterable_columns(self.active_result_source_frame())
+        if column not in available_columns:
+            self.statusBar().showMessage(f"'{column}' is not available in the current results table.", 4000)
+            return
+        row = ResultCustomFilterRow()
+        row.remove_requested.connect(self.remove_custom_result_filter)
+        row.changed.connect(self.refresh_results_filters)
+        row.set_columns(available_columns, current=column)
+        row.configure(column, operator, value)
+        self.custom_result_filters.append(row)
+        self.results_custom_filter_layout.addWidget(row)
+        self.refresh_results_filters()
+        self.refresh_results_table()
 
     def add_custom_result_filter(self) -> None:
         row = ResultCustomFilterRow()
@@ -1532,7 +2014,7 @@ class MainWindow(QMainWindow):
         family_suffix = "" if not family_text or family_text == "(all families)" else f" • {family_text}"
         if not self.has_seed_filter():
             self.results_info_label.setText(
-                "Results is intentionally empty until you add a family or custom filter. "
+                "Pick one of the starter buttons above or add your own filter. "
                 "Then use Variant controls to tune cutoffs and other variables."
             )
         else:
@@ -1673,6 +2155,15 @@ class MainWindow(QMainWindow):
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(workspace.outputs_root)))
 
+    def configure_current_dataset(self) -> None:
+        workspace = self.current_workspace()
+        if workspace is None:
+            QMessageBox.information(self, "No dataset", "Import or select a dataset before opening setup.")
+            return
+        dialog = DatasetSetupDialog(workspace, "", self)
+        if dialog.exec():
+            self.statusBar().showMessage(f"Saved dataset setup for {workspace.label}.", 5000)
+
     def run_analysis(self) -> None:
         workspace = self.current_workspace()
         if workspace is None:
@@ -1684,8 +2175,14 @@ class MainWindow(QMainWindow):
         try:
             validate_workspace_inputs(workspace)
         except Exception as exc:
-            QMessageBox.information(self, "Dataset not ready", str(exc))
-            return
+            dialog = DatasetSetupDialog(workspace, str(exc), self)
+            if not dialog.exec():
+                return
+            try:
+                validate_workspace_inputs(workspace)
+            except Exception as second_exc:
+                QMessageBox.information(self, "Dataset not ready", str(second_exc))
+                return
 
         self.analysis_thread = QThread(self)
         self.analysis_worker = AnalysisWorker(workspace.key, workspace)
@@ -1729,26 +2226,27 @@ class MainWindow(QMainWindow):
         self.settings["auto_download_updates"] = self.auto_download_box.isChecked()
         self.save_settings()
 
-    def check_for_updates(self) -> None:
+    def check_for_updates_on_launch(self) -> None:
+        self.check_for_updates(prompt_on_available=True, silent_errors=True)
+
+    def check_for_updates(
+        self,
+        _checked: bool = False,
+        *,
+        prompt_on_available: bool = False,
+        silent_errors: bool = False,
+    ) -> None:
         self.persist_update_settings()
         repo = str(self.settings["github_repo"])
         tag = str(self.settings["beta_release_tag"])
         if not repo:
-            QMessageBox.information(self, "No repo", "Enter an owner/repo value before checking for updates.")
+            if not silent_errors:
+                QMessageBox.information(self, "No repo", "Enter an owner/repo value before checking for updates.")
             return
 
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             status = build_update_status(repo, tag)
-            if (
-                status
-                and status.get("update_available")
-                and self.auto_download_box.isChecked()
-                and status.get("asset")
-                and not status.get("downloaded_path")
-            ):
-                download_path = download_update_asset(status["asset"], str(status.get("latest_version") or APP_VERSION))
-                status["downloaded_path"] = str(download_path)
         except Exception as exc:
             status = {"error": str(exc)}
         finally:
@@ -1756,6 +2254,65 @@ class MainWindow(QMainWindow):
 
         self.update_status = status
         self.render_update_status()
+        if status.get("error"):
+            if not silent_errors:
+                QMessageBox.critical(self, "Update check failed", str(status["error"]))
+            return
+        if prompt_on_available and status.get("update_available"):
+            self.prompt_for_available_update()
+
+    def prompt_for_available_update(self) -> None:
+        status = self.update_status or {}
+        if not status or not status.get("update_available"):
+            return
+
+        latest_version = str(status.get("latest_version") or APP_VERSION)
+        release_name = str(status.get("release_name") or "Latest release")
+        downloaded_path = Path(str(status.get("downloaded_path") or ""))
+        install_supported = bool(status.get("install_supported"))
+
+        if downloaded_path.exists() and install_supported:
+            response = QMessageBox.question(
+                self,
+                "Update ready",
+                f"{release_name} ({latest_version}) is already downloaded.\n\nInstall and relaunch now?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.Yes,
+            )
+            if response == QMessageBox.Yes:
+                self.install_downloaded_update()
+            return
+
+        message = (
+            f"A newer version is available: {APP_VERSION} -> {latest_version}\n\n"
+            f"Release: {release_name}\n\n"
+        )
+        if install_supported:
+            message += "Do you want to download it now?"
+        else:
+            message += "Do you want to download the latest package now?"
+
+        response = QMessageBox.question(
+            self,
+            "Update available",
+            message,
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        if response != QMessageBox.Yes:
+            return
+        self.download_latest_update()
+        downloaded_path = Path(str(self.update_status.get("downloaded_path") or ""))
+        if downloaded_path.exists() and install_supported:
+            install_response = QMessageBox.question(
+                self,
+                "Install update",
+                "The update finished downloading. Install and relaunch now?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.Yes,
+            )
+            if install_response == QMessageBox.Yes:
+                self.install_downloaded_update()
 
     def render_update_status(self) -> None:
         status = self.update_status or {}

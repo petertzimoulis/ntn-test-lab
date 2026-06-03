@@ -142,6 +142,20 @@ def _copy_dataset_tree(source_root: Path, raw_dir: Path) -> list[str]:
     return copied
 
 
+def add_files_to_workspace_raw(workspace: DatasetWorkspace, file_paths: list[Path]) -> list[str]:
+    source_files = [Path(path).expanduser().resolve() for path in file_paths if Path(path).expanduser().resolve().is_file()]
+    copied_files: list[str] = []
+    for source_path in source_files:
+        if source_path.suffix.lower() not in SUPPORTED_INPUT_SUFFIXES:
+            continue
+        preferred_relative_path = Path(source_path.parent.name or "files") / source_path.name
+        target_path = _unique_target_path(workspace.raw_dir, preferred_relative_path)
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source_path, target_path)
+        copied_files.append(str(target_path.relative_to(workspace.raw_dir)))
+    return copied_files
+
+
 def _create_dataset_workspace(key: str, label: str) -> tuple[DatasetWorkspace, Path]:
     base_dir = CUSTOM_DATASETS_DIR / key
     raw_dir = base_dir / "raw"
@@ -163,15 +177,24 @@ def _create_dataset_workspace(key: str, label: str) -> tuple[DatasetWorkspace, P
 
 
 def _finalize_imported_workspace(workspace: DatasetWorkspace, base_dir: Path, manifest_extra: dict[str, Any]) -> DatasetWorkspace:
+    input_ready = True
+    input_error = ""
     try:
         discover_input_files(workspace.raw_dir)
-    except Exception:
-        shutil.rmtree(base_dir, ignore_errors=True)
-        raise
+    except Exception as exc:
+        input_ready = False
+        input_error = str(exc)
 
     save_json_file(
         custom_dataset_manifest_path(workspace.key),
-        serialize_workspace(workspace, extra=manifest_extra),
+        serialize_workspace(
+            workspace,
+            extra={
+                **manifest_extra,
+                "input_ready": input_ready,
+                "input_error": input_error,
+            },
+        ),
     )
     return workspace
 

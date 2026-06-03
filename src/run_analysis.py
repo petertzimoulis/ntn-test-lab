@@ -21,8 +21,11 @@ from .dataset_workspaces import (
 from .load_data import (
     choose_truth_labels,
     discover_input_files,
+    has_preaggregated_vote_summary_table,
+    load_input_mapping_config,
     load_input_tables,
     merge_votes_with_truth,
+    prepare_preaggregated_vote_summary,
     select_analysis_scope,
 )
 from .matrix_selection import (
@@ -42,7 +45,7 @@ from .plots import (
     save_multiclass_confusion_matrix,
     slugify,
 )
-from .voting_methods import run_all_methods, run_multiclass_methods
+from .voting_methods import run_all_methods, run_multiclass_methods, run_summary_export_methods
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -366,7 +369,10 @@ def build_all_videos_test_matrix(
     subject_vote_table: pd.DataFrame,
     subject_level_predictions: pd.DataFrame,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    votes = votes_with_truth.sort_values(["subject_id", "created_at", "classification_id"], na_position="last").copy()
+    votes = votes_with_truth.copy()
+    if not votes.empty:
+        sort_columns = [column for column in ["subject_id", "created_at", "classification_id"] if column in votes.columns]
+        votes = votes.sort_values(sort_columns, na_position="last").copy()
     subject_metadata_rows: list[dict[str, object]] = []
     broad_votes = subject_vote_table[
         (subject_vote_table["mapping_type"] == "broad")
@@ -374,37 +380,52 @@ def build_all_videos_test_matrix(
     ].copy()
     broad_vote_counts = broad_votes.set_index("subject_id")["raw_total_votes"].to_dict()
 
-    for subject_id, group in votes.groupby("subject_id", sort=True):
-        first = group.iloc[0]
-        filename = pd.NA
-        run = pd.NA
-        event = pd.NA
-        subject_data = first.get("subject_data")
-        if isinstance(subject_data, str) and subject_data.strip():
-            try:
-                parsed = json.loads(subject_data)
-                entry = parsed.get(str(int(subject_id))) or parsed.get(str(subject_id)) or {}
-                filename = entry.get("Filename", pd.NA)
-                run = entry.get("Run", pd.NA)
-                event = entry.get("Event", pd.NA)
-            except (ValueError, TypeError, json.JSONDecodeError):
-                pass
+    if not votes.empty:
+        for subject_id, group in votes.groupby("subject_id", sort=True):
+            first = group.iloc[0]
+            filename = pd.NA
+            run = pd.NA
+            event = pd.NA
+            subject_data = first.get("subject_data")
+            if isinstance(subject_data, str) and subject_data.strip():
+                try:
+                    parsed = json.loads(subject_data)
+                    entry = parsed.get(str(int(subject_id))) or parsed.get(str(subject_id)) or {}
+                    filename = entry.get("Filename", pd.NA)
+                    run = entry.get("Run", pd.NA)
+                    event = entry.get("Event", pd.NA)
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    pass
 
-        true_labels = group["true_label"].dropna().unique().tolist()
-        true_label = true_labels[0] if true_labels else pd.NA
-        raw_total_votes = broad_vote_counts.get(subject_id, pd.NA)
-        subject_metadata_rows.append(
-            {
-                "subject_id": subject_id,
-                "filename": filename,
-                "run": run,
-                "event": event,
-                "true_label": true_label,
-                "has_truth_label": pd.notna(true_label),
-                "raw_total_votes": raw_total_votes,
-                "classification_depth_window": _classification_depth_window(raw_total_votes),
-            }
-        )
+            true_labels = group["true_label"].dropna().unique().tolist()
+            true_label = true_labels[0] if true_labels else pd.NA
+            raw_total_votes = broad_vote_counts.get(subject_id, pd.NA)
+            subject_metadata_rows.append(
+                {
+                    "subject_id": subject_id,
+                    "filename": filename,
+                    "run": run,
+                    "event": event,
+                    "true_label": true_label,
+                    "has_truth_label": pd.notna(true_label),
+                    "raw_total_votes": raw_total_votes,
+                    "classification_depth_window": _classification_depth_window(raw_total_votes),
+                }
+            )
+    elif not broad_votes.empty:
+        for row in broad_votes.itertuples():
+            subject_metadata_rows.append(
+                {
+                    "subject_id": row.subject_id,
+                    "filename": getattr(row, "Video", pd.NA),
+                    "run": pd.NA,
+                    "event": getattr(row, "Event_ID", pd.NA) if hasattr(row, "Event_ID") else pd.NA,
+                    "true_label": getattr(row, "true_label", pd.NA),
+                    "has_truth_label": pd.notna(getattr(row, "true_label", pd.NA)),
+                    "raw_total_votes": getattr(row, "raw_total_votes", pd.NA),
+                    "classification_depth_window": _classification_depth_window(getattr(row, "raw_total_votes", pd.NA)),
+                }
+            )
 
     metadata = pd.DataFrame(subject_metadata_rows).sort_values("subject_id").reset_index(drop=True)
 
@@ -513,8 +534,92 @@ def run_analysis_for_workspace(
 ) -> dict[str, object]:
     directories = ensure_output_directories(workspace)
 
+    mapping_config = load_input_mapping_config(directories["data_raw"])
     files = discover_input_files(directories["data_raw"])
     tables = load_input_tables(files)
+
+    summary_table_mode = (
+        tables.get("classifications") is not None
+        and has_preaggregated_vote_summary_table(tables.get("classifications"))
+        and "annotations" not in tables["classifications"].columns
+    )
+
+    if summary_table_mode:
+        parsed_votes = pd.DataFrame(
+            columns=[
+                "classification_id",
+                "subject_id",
+                "subject_ids",
+                "normalized_answer",
+                "confidence",
+                "created_at",
+                "annotations",
+                "metadata",
+                "unit_weight",
+            ]
+        )
+        summary_subject_votes = prepare_preaggregated_vote_summary(
+            tables["classifications"],
+            truth_label_column=mapping_config.truth_label_column,
+            truth_subject_id_column=mapping_config.truth_subject_id_column,
+            truth_track_value=mapping_config.truth_track_value,
+            truth_cascade_value=mapping_config.truth_cascade_value,
+        )
+        truth_labels = summary_subject_votes.loc[
+            :,
+            [column for column in ["subject_id", "interaction_type", "true_label", "true_multiclass_label"] if column in summary_subject_votes.columns],
+        ].drop_duplicates("subject_id")
+        votes_with_truth = summary_subject_votes.copy()
+        if "created_at" not in votes_with_truth.columns:
+            votes_with_truth["created_at"] = pd.NaT
+        if "classification_id" not in votes_with_truth.columns:
+            votes_with_truth["classification_id"] = pd.NA
+        if "normalized_answer" not in votes_with_truth.columns:
+            votes_with_truth["normalized_answer"] = pd.NA
+        if "subject_data" not in votes_with_truth.columns:
+            votes_with_truth["subject_data"] = pd.NA
+        skimming_summary = pd.DataFrame(columns=["vote_type", "true_label", "count", "fraction"])
+        scope_info = {
+            "workflow_id": None,
+            "subject_set_id": None,
+            "classification_rows": None,
+            "subject_rows": int(len(summary_subject_votes)),
+        }
+        results = run_summary_export_methods(summary_subject_votes)
+        results.update(
+            run_meta_analysis(
+                method_comparison=results["method_comparison"],
+                subject_level_predictions=results["subject_level_predictions"],
+                top_n=20,
+            )
+        )
+        results["classification_depth_summary_rows"] = pd.DataFrame()
+        results["christy_summary_rows"] = pd.DataFrame()
+        results["gold_medal_literature_summary_rows"] = pd.DataFrame()
+        all_videos_matrix, all_videos_column_map = build_all_videos_test_matrix(
+            votes_with_truth=votes_with_truth,
+            subject_vote_table=results["subject_vote_table"],
+            subject_level_predictions=results["subject_level_predictions"],
+        )
+        results["all_videos_test_matrix"] = all_videos_matrix
+        results["all_videos_test_matrix_columns"] = all_videos_column_map
+        results["top_matrix_rows"] = build_top_matrix_rows(
+            results["method_comparison"],
+            results.get("meta_method_comparison", pd.DataFrame()),
+            top_n=10,
+        )
+        save_processed_inputs(parsed_votes, votes_with_truth, truth_labels, skimming_summary, scope_info, directories)
+        save_tables(results, directories)
+        save_plots(results, directories)
+        return {
+            "parsed_votes": parsed_votes,
+            "votes_with_truth": votes_with_truth,
+            "truth_labels": truth_labels,
+            "results": results,
+            "scope_info": scope_info,
+            "directories": directories,
+            "workspace": workspace,
+        }
 
     scoped_classifications, scoped_subjects, scope_info = select_analysis_scope(
         classifications_df=tables["classifications"],
@@ -524,12 +629,20 @@ def run_analysis_for_workspace(
         subject_set_id=subject_set_id,
     )
 
-    parsed_votes = prepare_classification_frame(scoped_classifications)
+    parsed_votes = prepare_classification_frame(
+        scoped_classifications,
+        annotations_column=mapping_config.classification_annotations_column,
+        subject_ids_column=mapping_config.classification_subject_ids_column,
+    )
     truth_labels = choose_truth_labels(
         primary_truth_df=tables["truth"],
         parsed_votes_df=parsed_votes,
         subjects_df=scoped_subjects,
         prepared_subject_table_df=tables["prepared_subject_table"],
+        truth_label_column=mapping_config.truth_label_column,
+        truth_subject_id_column=mapping_config.truth_subject_id_column,
+        truth_track_value=mapping_config.truth_track_value,
+        truth_cascade_value=mapping_config.truth_cascade_value,
     )
     votes_with_truth = merge_votes_with_truth(parsed_votes, truth_labels)
     skimming_summary = summarize_skimming_truth(votes_with_truth)

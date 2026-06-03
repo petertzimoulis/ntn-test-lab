@@ -36,6 +36,19 @@ CONFIDENCE_ALIASES = {
     "not at all confident": "Not at all Confident",
 }
 
+ANNOTATION_COLUMN_CANDIDATES = [
+    "annotations",
+    "annotation",
+    "classification_annotations",
+]
+
+SUBJECT_ID_COLUMN_CANDIDATES = [
+    "subject_ids",
+    "subject_id",
+    "subject ids",
+    "zooniverse_subject_id",
+]
+
 
 def parse_jsonish(value: Any) -> Any:
     if value is None or (isinstance(value, float) and pd.isna(value)):
@@ -131,6 +144,19 @@ def normalize_confidence(value: Any) -> str:
     return normalized if normalized is not None else "Not at all Confident"
 
 
+def _normalize_column_name(name: Any) -> str:
+    return "".join(ch if ch.isalnum() else "_" for ch in str(name).strip().lower()).strip("_")
+
+
+def _find_column(columns: list[str], candidates: list[str]) -> str | None:
+    normalized = {_normalize_column_name(column): column for column in columns}
+    for candidate in candidates:
+        match = normalized.get(_normalize_column_name(candidate))
+        if match is not None:
+            return match
+    return None
+
+
 def build_user_identifier(row: pd.Series) -> str:
     user_id = row.get("user_id")
     if pd.notna(user_id):
@@ -188,18 +214,39 @@ def parse_metadata_timing(metadata: Any) -> dict[str, Any]:
     }
 
 
-def prepare_classification_frame(classifications_df: pd.DataFrame) -> pd.DataFrame:
+def prepare_classification_frame(
+    classifications_df: pd.DataFrame,
+    annotations_column: str | None = None,
+    subject_ids_column: str | None = None,
+) -> pd.DataFrame:
     df = classifications_df.copy()
 
-    if "annotations" not in df.columns:
-        raise ValueError("Raw classifications CSV is missing the required 'annotations' column.")
-    if "subject_ids" not in df.columns:
-        raise ValueError("Raw classifications CSV is missing the required 'subject_ids' column.")
+    resolved_annotations = (
+        annotations_column
+        if annotations_column in df.columns
+        else _find_column(list(df.columns), ANNOTATION_COLUMN_CANDIDATES)
+    )
+    resolved_subject_ids = (
+        subject_ids_column
+        if subject_ids_column in df.columns
+        else _find_column(list(df.columns), SUBJECT_ID_COLUMN_CANDIDATES)
+    )
 
-    df["subject_id"] = df["subject_ids"].apply(parse_subject_id).astype("Int64")
-    df["answer_raw"] = df["annotations"].apply(lambda value: extract_task_value(value, "T0"))
-    df["confidence_raw"] = df["annotations"].apply(lambda value: extract_task_value(value, "T1"))
-    df["comment"] = df["annotations"].apply(extract_optional_comment)
+    if resolved_annotations is None:
+        raise ValueError(
+            "Raw classifications data is missing the annotations column. "
+            f"Available columns: {', '.join(map(str, df.columns.tolist()[:15]))}"
+        )
+    if resolved_subject_ids is None:
+        raise ValueError(
+            "Raw classifications data is missing the subject-id column. "
+            f"Available columns: {', '.join(map(str, df.columns.tolist()[:15]))}"
+        )
+
+    df["subject_id"] = df[resolved_subject_ids].apply(parse_subject_id).astype("Int64")
+    df["answer_raw"] = df[resolved_annotations].apply(lambda value: extract_task_value(value, "T0"))
+    df["confidence_raw"] = df[resolved_annotations].apply(lambda value: extract_task_value(value, "T1"))
+    df["comment"] = df[resolved_annotations].apply(extract_optional_comment)
     df["normalized_answer"] = df["answer_raw"].apply(normalize_answer)
     df["confidence"] = df["confidence_raw"].apply(normalize_confidence)
     df["confidence_weight"] = df["confidence"].map(CONFIDENCE_WEIGHTS).astype(float)
@@ -212,7 +259,7 @@ def prepare_classification_frame(classifications_df: pd.DataFrame) -> pd.DataFra
     keep_columns = [
         "classification_id",
         "subject_id",
-        "subject_ids",
+        resolved_subject_ids,
         "user_identifier",
         "user_id",
         "user_name",
@@ -232,10 +279,15 @@ def prepare_classification_frame(classifications_df: pd.DataFrame) -> pd.DataFra
         "confidence",
         "confidence_weight",
         "comment",
-        "annotations",
+        resolved_annotations,
         "metadata",
         "subject_data",
         "unit_weight",
     ]
     existing_columns = [column for column in keep_columns if column in df.columns]
-    return df[existing_columns].copy()
+    result = df[existing_columns].copy()
+    if resolved_subject_ids != "subject_ids" and resolved_subject_ids in result.columns:
+        result["subject_ids"] = result[resolved_subject_ids]
+    if resolved_annotations != "annotations" and resolved_annotations in result.columns:
+        result["annotations"] = result[resolved_annotations]
+    return result

@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from pandas.errors import EmptyDataError
 
 from .plots import slugify
 
@@ -163,6 +164,15 @@ def expected_confusion_filename(row: pd.Series) -> str:
     )
 
 
+def read_csv_if_available(path: Path) -> pd.DataFrame | None:
+    if not path.exists():
+        return None
+    try:
+        return pd.read_csv(path)
+    except EmptyDataError:
+        return None
+
+
 def load_catalog(summary_dir: Path, processed_dir: Path, confusion_dir: Path) -> CatalogBundle:
     confusion_index = build_confusion_index(confusion_dir)
     catalog_files = build_catalog_files(summary_dir)
@@ -171,9 +181,10 @@ def load_catalog(summary_dir: Path, processed_dir: Path, confusion_dir: Path) ->
 
     catalog_frames: list[pd.DataFrame] = []
     for source_name, path in catalog_files.items():
-        if not path.exists():
+        frame = read_csv_if_available(path)
+        if frame is None:
             continue
-        frame = normalize_columns(pd.read_csv(path), source_name)
+        frame = normalize_columns(frame, source_name)
         frame["source_table"] = source_name
         frame["user_z_threshold"] = frame["method_name"].apply(extract_user_z)
         frame["comparison_key"] = frame.apply(build_row_key, axis=1)
@@ -205,9 +216,9 @@ def load_catalog(summary_dir: Path, processed_dir: Path, confusion_dir: Path) ->
 
     prediction_frames: list[pd.DataFrame] = []
     for source_name, path in prediction_files.items():
-        if not path.exists():
+        frame = read_csv_if_available(path)
+        if frame is None:
             continue
-        frame = pd.read_csv(path)
         if "classification_depth" not in frame.columns:
             frame["classification_depth"] = np.nan
         frame["prediction_source"] = source_name
@@ -234,11 +245,11 @@ def load_catalog(summary_dir: Path, processed_dir: Path, confusion_dir: Path) ->
             ]
         )
 
-    raw_tables = {
-        name: pd.read_csv(path)
-        for name, path in raw_table_files.items()
-        if path.exists()
-    }
+    raw_tables: dict[str, pd.DataFrame] = {}
+    for name, path in raw_table_files.items():
+        frame = read_csv_if_available(path)
+        if frame is not None:
+            raw_tables[name] = frame
 
     subject_vote_table = raw_tables.get("subject_vote_table", pd.DataFrame()).copy()
     if not subject_vote_table.empty:
