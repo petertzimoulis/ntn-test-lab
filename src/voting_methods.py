@@ -16,8 +16,15 @@ TRACK_RATIO_THRESHOLDS = [0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 
 CONFIDENT_DUCK_THRESHOLDS = [0.10, 0.20, 0.30, 0.40, 0.50]
 ENSEMBLE_THRESHOLDS = [0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60]
 BAYESIAN_PRIOR_STRENGTHS = [1.0, 3.0, 5.0]
+SUMMARY_MIN_VOTE_THRESHOLDS = [3, 5, 8, 12, 20]
+SUMMARY_MARGIN_GATE_THRESHOLDS = [0.05, 0.10, 0.15, 0.20, 0.30, 0.40]
 PERSONAL_DURATION_ZSCORE_THRESHOLDS = [1.5, 2.0, 2.5, 3.0]
 CHRISTY_TRACK_SCORE_THRESHOLDS = [0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75]
+REDUCER_ACCURACY_CUTOFF = 0.20
+REDUCER_MIN_DURATION_SECONDS = 6.0
+REDUCER_LONG_DURATION_SECONDS = 10.0
+REDUCER_LONG_DURATION_FACTOR = 1.2
+REDUCER_SHORT_DURATION_FACTOR = 0.5
 CASCADE_RESCUE_RULES = [
     {"entropy_min": 1.50, "max_share_max": 0.45, "mean_conf_max": 0.45, "min_votes": 6},
     {"entropy_min": 1.70, "max_share_max": 0.50, "mean_conf_max": 0.45, "min_votes": 6},
@@ -211,6 +218,51 @@ def _global_user_reliability(votes_df: pd.DataFrame) -> pd.DataFrame:
 def _attach_global_reliability_weights(votes_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     reliability = _global_user_reliability(votes_df)
     return votes_df.merge(reliability, on="user_identifier", how="left"), reliability
+
+
+def _reducer_style_user_reliability(votes_df: pd.DataFrame) -> pd.DataFrame:
+    counted = votes_df[votes_df["counted_vote"] & votes_df["true_label"].notna()].copy()
+    if counted.empty:
+        return pd.DataFrame(
+            columns=[
+                "user_identifier",
+                "reducer_correct_votes",
+                "reducer_total_votes",
+                "reducer_accuracy",
+                "reducer_accuracy_squared_weight",
+                "reducer_passes_accuracy_cut",
+            ]
+        )
+
+    counted["correct"] = (counted["binary_vote"] == counted["true_label"]).astype(int)
+    grouped = counted.groupby("user_identifier").agg(
+        reducer_correct_votes=("correct", "sum"),
+        reducer_total_votes=("correct", "size"),
+    )
+    grouped["reducer_accuracy"] = grouped["reducer_correct_votes"] / grouped["reducer_total_votes"]
+    grouped["reducer_accuracy_squared_weight"] = grouped["reducer_accuracy"] ** 2
+    grouped["reducer_passes_accuracy_cut"] = grouped["reducer_accuracy"].ge(REDUCER_ACCURACY_CUTOFF)
+    return grouped.reset_index()
+
+
+def _attach_reducer_style_weights(votes_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    reliability = _reducer_style_user_reliability(votes_df)
+    working = votes_df.merge(reliability, on="user_identifier", how="left")
+    duration = pd.to_numeric(working.get("classification_duration_seconds"), errors="coerce")
+    working["reducer_time_factor"] = np.where(
+        duration > REDUCER_LONG_DURATION_SECONDS,
+        REDUCER_LONG_DURATION_FACTOR,
+        np.where(duration < REDUCER_MIN_DURATION_SECONDS, REDUCER_SHORT_DURATION_FACTOR, 1.0),
+    )
+    working["reducer_keep_vote"] = working["reducer_passes_accuracy_cut"].fillna(False) & (
+        duration.isna() | duration.gt(REDUCER_MIN_DURATION_SECONDS)
+    )
+    working["reducer_weight"] = np.where(
+        working["reducer_keep_vote"],
+        working["reducer_accuracy_squared_weight"].fillna(0.0) * working["reducer_time_factor"].fillna(1.0),
+        0.0,
+    )
+    return working, reliability
 
 
 def _attach_leave_one_subject_out_weights(votes_df: pd.DataFrame) -> pd.DataFrame:
@@ -790,6 +842,17 @@ def _evaluate_subject_table(
     return summary, predictions_df
 
 
+def _annotate_variant(
+    summary: dict[str, object],
+    predictions: pd.DataFrame,
+    **metadata: object,
+) -> tuple[dict[str, object], pd.DataFrame]:
+    for key, value in metadata.items():
+        summary[key] = value
+        predictions[key] = value
+    return summary, predictions
+
+
 def _vote_level_baseline(votes_df: pd.DataFrame, mapping_type: str) -> tuple[dict[str, object], pd.DataFrame]:
     counted = votes_df[votes_df["counted_vote"] & votes_df["true_label"].notna()].copy()
     counted["prediction"] = counted["binary_vote"]
@@ -821,6 +884,70 @@ def _vote_level_baseline(votes_df: pd.DataFrame, mapping_type: str) -> tuple[dic
     predictions["subset_group"] = "full_dataset"
     predictions["count_unit"] = "vote"
     predictions["counted"] = True
+    return summary, predictions
+
+
+def _summary_vote_level_baseline(summary_subject_votes: pd.DataFrame, mapping_type: str) -> tuple[dict[str, object], pd.DataFrame]:
+    eligible = summary_subject_votes[summary_subject_votes["true_label"].notna()].copy()
+    records: list[dict[str, object]] = []
+    for row in eligible.itertuples():
+        track_votes = float(getattr(row, "track_votes", 0) or 0)
+        cascade_votes = float(getattr(row, "cascade_votes", 0) or 0)
+        if track_votes > 0:
+            records.append(
+                {
+                    "subject_id": row.subject_id,
+                    "true_label": row.true_label,
+                    "prediction": "Track",
+                    "track_score": 1.0,
+                    "cascade_score": 0.0,
+                    "contributing_votes": track_votes,
+                }
+            )
+        if cascade_votes > 0:
+            records.append(
+                {
+                    "subject_id": row.subject_id,
+                    "true_label": row.true_label,
+                    "prediction": "Cascade",
+                    "track_score": 0.0,
+                    "cascade_score": 1.0,
+                    "contributing_votes": cascade_votes,
+                }
+            )
+
+    predictions = pd.DataFrame.from_records(
+        records,
+        columns=[
+            "subject_id",
+            "true_label",
+            "prediction",
+            "track_score",
+            "cascade_score",
+            "contributing_votes",
+        ],
+    )
+    predictions["method_name"] = "Summary Export Individual Vote Matrix"
+    predictions["method_family"] = "Summary Export Individual Vote Matrix"
+    predictions["mapping_type"] = mapping_type
+    predictions["threshold"] = np.nan
+    predictions["notes"] = (
+        "Each Track and Cascade vote from the per-video summary export is counted directly into the confusion matrix."
+    )
+    predictions["subset_group"] = "full_dataset"
+    predictions["count_unit"] = "vote"
+    predictions["counted"] = predictions["prediction"].notna()
+
+    summary = _method_summary(
+        predictions_df=predictions,
+        method_name="Summary Export Individual Vote Matrix",
+        mapping_type=mapping_type,
+        threshold=np.nan,
+        notes=predictions["notes"].iloc[0] if not predictions.empty else "",
+        subset_group="full_dataset",
+        method_family="Summary Export Individual Vote Matrix",
+        count_unit="vote",
+    )
     return summary, predictions
 
 
@@ -1334,9 +1461,47 @@ def run_all_methods(votes_with_truth: pd.DataFrame) -> dict[str, pd.DataFrame]:
                 subset_group="high_confidence_subset",
             )
 
+        reducer_votes, reducer_reliability = _attach_reducer_style_weights(mapped_votes)
+        reducer_quality_votes = reducer_votes[reducer_votes["reducer_keep_vote"]].copy()
+        if not reducer_quality_votes.empty:
+            reducer_subject_votes = aggregate_subject_votes(
+                reducer_quality_votes,
+                mapping_name=mapping_type,
+                weight_column="reducer_weight",
+                weighted_tie_break="cascade",
+            )
+            reducer_probability = _normalize_probability(
+                reducer_subject_votes["weighted_track_score"].clip(lower=0),
+                reducer_subject_votes["weighted_cascade_score"].clip(lower=0),
+            )
+            reducer_summary, reducer_predictions = _evaluate_subject_table(
+                subject_df=reducer_subject_votes,
+                prediction=reducer_subject_votes["weighted_prediction"],
+                method_name="Reducer-Style Weighted Vote",
+                mapping_type=mapping_type,
+                threshold=np.nan,
+                notes=(
+                    "Adopts the reducer-style heuristic from the external script: keep only users with at least 20 percent "
+                    "same-dataset binary accuracy, weight votes by accuracy squared, drop votes at or below 6 seconds when "
+                    "timing is available, and boost longer-than-10-second votes by a factor of 1.2."
+                ),
+                subset_group="filtered_dataset",
+                method_family="Reducer-Style Weighted Vote",
+                track_score=reducer_probability,
+                cascade_score=1 - reducer_probability,
+            )
+            summaries.append(reducer_summary)
+            prediction_frames.append(reducer_predictions)
+
         weighted_votes, reliability_table = _attach_global_reliability_weights(mapped_votes)
         reliability_table = reliability_table.merge(behavior_stats, on="user_identifier", how="left")
         reliability_table = reliability_table.merge(experience_stats, on="user_identifier", how="left")
+        if not reducer_reliability.empty:
+            reliability_table = reliability_table.merge(
+                reducer_reliability,
+                on="user_identifier",
+                how="left",
+            )
         n_answer_classes = int(mapped_votes.loc[mapped_votes["counted_vote"], "binary_vote"].dropna().nunique())
         reliability_table = _attach_christy_genuine_user_flags(
             reliability_table,
@@ -1733,6 +1898,10 @@ def run_summary_export_methods(summary_subject_votes: pd.DataFrame) -> dict[str,
         total_vote_sum = float(subject_votes["total_votes"].sum())
         global_track_prior = float(subject_votes["track_votes"].sum()) / total_vote_sum if total_vote_sum > 0 else 0.5
 
+        vote_level_summary, vote_level_predictions = _summary_vote_level_baseline(subject_votes, mapping_type)
+        summaries.append(vote_level_summary)
+        prediction_frames.append(vote_level_predictions)
+
         majority_summary, majority_predictions = _evaluate_subject_table(
             subject_df=subject_votes,
             prediction=subject_votes["majority_vote_prediction"],
@@ -1748,44 +1917,167 @@ def run_summary_export_methods(summary_subject_votes: pd.DataFrame) -> dict[str,
             track_score=subject_votes["track_votes"],
             cascade_score=subject_votes["cascade_votes"],
         )
+        majority_summary, majority_predictions = _annotate_variant(
+            majority_summary,
+            majority_predictions,
+            minimum_total_votes_required=np.nan,
+            minimum_vote_margin_required=np.nan,
+            bayesian_prior_strength=np.nan,
+            vote_gate_type="none",
+            global_track_prior=global_track_prior,
+        )
         summaries.append(majority_summary)
         prediction_frames.append(majority_predictions)
 
-        threshold_start = len(summaries)
-        _append_threshold_family(
-            summaries=summaries,
-            prediction_frames=prediction_frames,
-            subject_votes=subject_votes,
-            mapping_type=mapping_type,
-            method_name="Summary Export Track Ratio Threshold",
-            method_family="Summary Export Track Ratio Threshold",
-            notes=(
-                "Sweeps thresholds over the pre-aggregated Track Ratio in the summary export. "
-                "Raw per-user classifications are not required."
-            ),
-            subset_group="full_dataset",
+        threshold_notes = (
+            "Sweeps thresholds over the pre-aggregated Track Ratio in the summary export. "
+            "Raw per-user classifications are not required."
         )
+        bayes_notes = "Bayesian smoothing applied directly to the per-video Track/Cascade counts in the summary export."
 
-        bayes_start = len(summaries)
-        _append_bayesian_threshold_family(
-            summaries=summaries,
-            prediction_frames=prediction_frames,
-            subject_votes=subject_votes,
-            mapping_type=mapping_type,
-            global_track_prior=global_track_prior,
-        )
-        for index in range(bayes_start, len(summaries)):
-            summaries[index]["method_name"] = "Summary Export Bayesian-Smoothed Track Ratio"
-            summaries[index]["method_family"] = "Summary Export Bayesian-Smoothed Track Ratio"
-            summaries[index]["notes"] = (
-                "Bayesian smoothing applied directly to the per-video Track/Cascade counts in the summary export."
+        subset_variants: list[tuple[pd.DataFrame, str, float | None, str]] = [
+            (subject_votes, "full_dataset", None, "none"),
+        ]
+        for minimum_votes in SUMMARY_MIN_VOTE_THRESHOLDS:
+            filtered_votes = subject_votes[subject_votes["total_votes"].ge(minimum_votes)].copy()
+            if filtered_votes.empty:
+                continue
+            subset_variants.append((filtered_votes, f"min_votes_{minimum_votes}_plus", float(minimum_votes), "minimum_votes"))
+
+            majority_subset_summary, majority_subset_predictions = _evaluate_subject_table(
+                subject_df=filtered_votes,
+                prediction=filtered_votes["majority_vote_prediction"],
+                method_name=f"Summary Export Majority Vote (min votes >= {minimum_votes})",
+                mapping_type=mapping_type,
+                threshold=np.nan,
+                notes=(
+                    "Uses the per-video Track and Cascade counts already bundled in the summary export, "
+                    f"restricted to videos with at least {minimum_votes} votes."
+                ),
+                subset_group=f"min_votes_{minimum_votes}_plus",
+                method_family="Summary Export Majority Vote",
+                track_score=filtered_votes["track_votes"],
+                cascade_score=filtered_votes["cascade_votes"],
             )
-        for frame_index in range(bayes_start, len(prediction_frames)):
-            prediction_frames[frame_index]["method_name"] = "Summary Export Bayesian-Smoothed Track Ratio"
-            prediction_frames[frame_index]["method_family"] = "Summary Export Bayesian-Smoothed Track Ratio"
-            prediction_frames[frame_index]["notes"] = (
-                "Bayesian smoothing applied directly to the per-video Track/Cascade counts in the summary export."
+            majority_subset_summary, majority_subset_predictions = _annotate_variant(
+                majority_subset_summary,
+                majority_subset_predictions,
+                minimum_total_votes_required=float(minimum_votes),
+                minimum_vote_margin_required=np.nan,
+                bayesian_prior_strength=np.nan,
+                vote_gate_type="minimum_votes",
+                global_track_prior=global_track_prior,
             )
+            summaries.append(majority_subset_summary)
+            prediction_frames.append(majority_subset_predictions)
+
+        for variant_votes, subset_group, minimum_votes, gate_type in subset_variants:
+            threshold_start = len(summaries)
+            _append_threshold_family(
+                summaries=summaries,
+                prediction_frames=prediction_frames,
+                subject_votes=variant_votes,
+                mapping_type=mapping_type,
+                method_name=(
+                    "Summary Export Track Ratio Threshold"
+                    if minimum_votes is None
+                    else f"Summary Export Track Ratio Threshold (min votes >= {int(minimum_votes)})"
+                ),
+                method_family="Summary Export Track Ratio Threshold",
+                notes=threshold_notes if minimum_votes is None else f"{threshold_notes} Only videos with at least {int(minimum_votes)} votes are included.",
+                subset_group=subset_group,
+            )
+            for index in range(threshold_start, len(summaries)):
+                summaries[index]["minimum_total_votes_required"] = minimum_votes if minimum_votes is not None else np.nan
+                summaries[index]["minimum_vote_margin_required"] = np.nan
+                summaries[index]["bayesian_prior_strength"] = np.nan
+                summaries[index]["vote_gate_type"] = gate_type
+                summaries[index]["global_track_prior"] = global_track_prior
+            for frame_index in range(threshold_start, len(prediction_frames)):
+                prediction_frames[frame_index]["minimum_total_votes_required"] = minimum_votes if minimum_votes is not None else np.nan
+                prediction_frames[frame_index]["minimum_vote_margin_required"] = np.nan
+                prediction_frames[frame_index]["bayesian_prior_strength"] = np.nan
+                prediction_frames[frame_index]["vote_gate_type"] = gate_type
+                prediction_frames[frame_index]["global_track_prior"] = global_track_prior
+
+            bayes_start = len(summaries)
+            _append_bayesian_threshold_family(
+                summaries=summaries,
+                prediction_frames=prediction_frames,
+                subject_votes=variant_votes,
+                mapping_type=mapping_type,
+                global_track_prior=global_track_prior,
+            )
+            for index in range(bayes_start, len(summaries)):
+                method_name = str(summaries[index]["method_name"])
+                prior_strength = np.nan
+                if "prior=" in method_name:
+                    try:
+                        prior_strength = float(method_name.split("prior=")[1].split(")")[0])
+                    except Exception:
+                        prior_strength = np.nan
+                suffix = "" if minimum_votes is None else f" (min votes >= {int(minimum_votes)})"
+                summaries[index]["method_name"] = (
+                    f"Summary Export Bayesian-Smoothed Track Ratio (prior={prior_strength:g}){suffix}"
+                    if pd.notna(prior_strength)
+                    else f"Summary Export Bayesian-Smoothed Track Ratio{suffix}"
+                )
+                summaries[index]["method_family"] = "Summary Export Bayesian-Smoothed Track Ratio"
+                summaries[index]["notes"] = bayes_notes if minimum_votes is None else f"{bayes_notes} Only videos with at least {int(minimum_votes)} votes are included."
+                summaries[index]["subset_group"] = subset_group
+                summaries[index]["minimum_total_votes_required"] = minimum_votes if minimum_votes is not None else np.nan
+                summaries[index]["minimum_vote_margin_required"] = np.nan
+                summaries[index]["bayesian_prior_strength"] = prior_strength
+                summaries[index]["vote_gate_type"] = gate_type
+                summaries[index]["global_track_prior"] = global_track_prior
+            for frame_index in range(bayes_start, len(prediction_frames)):
+                method_name = str(prediction_frames[frame_index]["method_name"].iloc[0])
+                prior_strength = np.nan
+                if "prior=" in method_name:
+                    try:
+                        prior_strength = float(method_name.split("prior=")[1].split(")")[0])
+                    except Exception:
+                        prior_strength = np.nan
+                suffix = "" if minimum_votes is None else f" (min votes >= {int(minimum_votes)})"
+                prediction_frames[frame_index]["method_name"] = (
+                    f"Summary Export Bayesian-Smoothed Track Ratio (prior={prior_strength:g}){suffix}"
+                    if pd.notna(prior_strength)
+                    else f"Summary Export Bayesian-Smoothed Track Ratio{suffix}"
+                )
+                prediction_frames[frame_index]["method_family"] = "Summary Export Bayesian-Smoothed Track Ratio"
+                prediction_frames[frame_index]["notes"] = bayes_notes if minimum_votes is None else f"{bayes_notes} Only videos with at least {int(minimum_votes)} votes are included."
+                prediction_frames[frame_index]["subset_group"] = subset_group
+                prediction_frames[frame_index]["minimum_total_votes_required"] = minimum_votes if minimum_votes is not None else np.nan
+                prediction_frames[frame_index]["minimum_vote_margin_required"] = np.nan
+                prediction_frames[frame_index]["bayesian_prior_strength"] = prior_strength
+                prediction_frames[frame_index]["vote_gate_type"] = gate_type
+                prediction_frames[frame_index]["global_track_prior"] = global_track_prior
+
+        for margin_threshold in SUMMARY_MARGIN_GATE_THRESHOLDS:
+            gated_prediction = subject_votes["majority_vote_prediction"].where(subject_votes["vote_margin"] >= margin_threshold, pd.NA)
+            gated_summary, gated_predictions = _evaluate_subject_table(
+                subject_df=subject_votes,
+                prediction=gated_prediction,
+                method_name=f"Summary Export Margin-Gated Majority Vote (margin >= {margin_threshold:.2f})",
+                mapping_type=mapping_type,
+                threshold=margin_threshold,
+                notes="Only classify videos whose Track/Cascade vote margin clears the selected threshold.",
+                subset_group="margin_gated_subset",
+                method_family="Summary Export Margin-Gated Majority Vote",
+                track_score=subject_votes["track_votes"],
+                cascade_score=subject_votes["cascade_votes"],
+            )
+            gated_summary, gated_predictions = _annotate_variant(
+                gated_summary,
+                gated_predictions,
+                minimum_total_votes_required=np.nan,
+                minimum_vote_margin_required=float(margin_threshold),
+                bayesian_prior_strength=np.nan,
+                vote_gate_type="minimum_margin",
+                global_track_prior=global_track_prior,
+            )
+            summaries.append(gated_summary)
+            prediction_frames.append(gated_predictions)
 
         margin_bins.append(_margin_bin_table(subject_votes, mapping_type))
 

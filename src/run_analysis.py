@@ -560,10 +560,14 @@ def run_analysis_for_workspace(
         )
         summary_subject_votes = prepare_preaggregated_vote_summary(
             tables["classifications"],
+            truth_df=tables["truth"],
             truth_label_column=mapping_config.truth_label_column,
             truth_subject_id_column=mapping_config.truth_subject_id_column,
             truth_track_value=mapping_config.truth_track_value,
             truth_cascade_value=mapping_config.truth_cascade_value,
+            summary_track_votes_column=mapping_config.summary_track_votes_column,
+            summary_cascade_votes_column=mapping_config.summary_cascade_votes_column,
+            summary_track_ratio_column=mapping_config.summary_track_ratio_column,
         )
         truth_labels = summary_subject_votes.loc[
             :,

@@ -46,7 +46,14 @@ from PySide6.QtWidgets import (
 
 from src.app_state import ROOT, SETTINGS_FILE, ensure_state_dirs, load_json_file, save_json_file
 from src.catalog_loader import CatalogBundle, load_catalog
-from src.load_data import InputMappingConfig, list_input_candidates, load_input_mapping_config, save_input_mapping_config
+from src.load_data import (
+    InputMappingConfig,
+    infer_import_type,
+    list_input_candidates,
+    load_input_mapping_config,
+    save_input_mapping_config,
+)
+from src.result_variants import build_live_threshold_rows, supports_live_threshold
 from src.release_info import APP_NAME, APP_VERSION, DEFAULT_BETA_RELEASE_TAG, DEFAULT_GITHUB_REPO
 from src.run_analysis import run_analysis_for_workspace
 from src.update_manager import (
@@ -81,6 +88,9 @@ SETTINGS_DEFAULTS = {
     "auto_download_updates": True,
 }
 
+SUMMARY_TRACK_COLUMN_HINTS = {"tracks", "track_votes", "track vote count", "track count"}
+SUMMARY_CASCADE_COLUMN_HINTS = {"cascades", "cascade_votes", "cascade vote count", "cascade count"}
+
 RESULT_METRIC_COLUMNS = [
     "accuracy",
     "balanced_accuracy",
@@ -101,6 +111,10 @@ RESULT_FILTER_PRIORITY = [
     "subset_group",
     "count_unit",
     "threshold",
+    "minimum_total_votes_required",
+    "minimum_vote_margin_required",
+    "bayesian_prior_strength",
+    "vote_gate_type",
     "classification_depth",
     "raw_classification_cap_per_video",
     "user_z_threshold",
@@ -129,16 +143,24 @@ RESULT_FILTER_EXCLUDED = {
 
 RESULT_STARTER_FAMILY_PRIORITY = [
     ("Best Overall", "Meta Analysis"),
+    ("Reducer Style", "Reducer-Style Weighted Vote"),
     ("Track Ratio Sweep", "Summary Export Track Ratio Threshold"),
     ("Bayesian Sweep", "Summary Export Bayesian-Smoothed Track Ratio"),
+    ("Margin Gate Sweep", "Summary Export Margin-Gated Majority Vote"),
     ("Majority Vote", "Summary Export Majority Vote"),
 ]
 
 RESULT_QUICK_FILTER_PRESETS = [
     ("Broad only", "mapping_type", "equals", "broad"),
     ("Strict only", "mapping_type", "equals", "strict"),
+    ("Full dataset only", "vote_gate_type", "equals", "none"),
     ("Threshold >= 0.50", "threshold", ">=", "0.50"),
     ("Balanced acc >= 0.55", "balanced_accuracy", ">=", "0.55"),
+    ("Min votes >= 8", "minimum_total_votes_required", ">=", "8"),
+    ("Min votes >= 12", "minimum_total_votes_required", ">=", "12"),
+    ("Margin-gated only", "vote_gate_type", "equals", "minimum_margin"),
+    ("Margin >= 0.20", "minimum_vote_margin_required", ">=", "0.20"),
+    ("Bayes prior >= 3", "bayesian_prior_strength", ">=", "3"),
 ]
 
 CUSTOM_FILTER_OPERATORS = [
@@ -213,6 +235,10 @@ class NumericFilterControl(QWidget):
     def __init__(self) -> None:
         super().__init__()
         self._values: list[float] = []
+        self._minimum = 0.0
+        self._maximum = 0.0
+        self._step = 0.01
+        self.mode = "discrete"
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -237,6 +263,7 @@ class NumericFilterControl(QWidget):
         layout.addWidget(self.spin)
 
     def set_values(self, values: list[float], current: float | None = None, allow_any: bool = True) -> None:
+        self.mode = "discrete"
         self._values = values
         self.any_box.blockSignals(True)
         self.any_box.setChecked(allow_any)
@@ -248,6 +275,7 @@ class NumericFilterControl(QWidget):
             decimals = 0 if all(float(v).is_integer() for v in values) else 4
             self.spin.setDecimals(decimals)
             self.spin.setRange(min(values), max(values))
+            self.spin.setSingleStep(1.0 if decimals == 0 else 0.01)
             selected = current if current is not None else values[0]
             index = min(range(len(values)), key=lambda idx: abs(values[idx] - selected))
             self.slider.setValue(index)
@@ -256,31 +284,97 @@ class NumericFilterControl(QWidget):
         self.spin.blockSignals(False)
         self._any_toggled(self.any_box.isChecked())
 
+    def set_range(
+        self,
+        minimum: float,
+        maximum: float,
+        current: float | None = None,
+        *,
+        step: float = 0.01,
+        allow_any: bool = False,
+    ) -> None:
+        self.mode = "continuous"
+        self._values = []
+        self._minimum = float(minimum)
+        self._maximum = float(max(maximum, minimum))
+        self._step = max(float(step), 1e-6)
+        span = self._maximum - self._minimum
+
+        decimals = 0
+        probe = self._step
+        while decimals < 4 and not float(probe).is_integer():
+            probe *= 10
+            decimals += 1
+
+        self.any_box.blockSignals(True)
+        self.any_box.setChecked(allow_any)
+        self.any_box.blockSignals(False)
+        self.slider.blockSignals(True)
+        self.spin.blockSignals(True)
+        self.slider.setRange(0, 1000)
+        self.spin.setDecimals(decimals)
+        self.spin.setRange(self._minimum, self._maximum)
+        self.spin.setSingleStep(self._step)
+        selected = self._clamp_continuous_value(current if current is not None else self._minimum)
+        slider_value = 0 if span <= 0 else int(round(((selected - self._minimum) / span) * 1000))
+        self.slider.setValue(slider_value)
+        self.spin.setValue(selected)
+        self.slider.blockSignals(False)
+        self.spin.blockSignals(False)
+        self._any_toggled(self.any_box.isChecked())
+
     def _any_toggled(self, checked: bool) -> None:
-        active = (not checked) and bool(self._values)
+        active = not checked and (bool(self._values) or self.mode == "continuous")
         self.slider.setEnabled(active)
         self.spin.setEnabled(active)
         self.changed.emit()
 
     def _slider_changed(self, index: int) -> None:
-        if 0 <= index < len(self._values):
-            self.spin.blockSignals(True)
-            self.spin.setValue(self._values[index])
-            self.spin.blockSignals(False)
+        self.spin.blockSignals(True)
+        if self.mode == "discrete":
+            if 0 <= index < len(self._values):
+                self.spin.setValue(self._values[index])
+        else:
+            self.spin.setValue(self._continuous_value_for_slider(index))
+        self.spin.blockSignals(False)
         self.changed.emit()
 
     def _spin_changed(self, value: float) -> None:
-        if self._values:
-            index = min(range(len(self._values)), key=lambda idx: abs(self._values[idx] - value))
-            self.slider.blockSignals(True)
-            self.slider.setValue(index)
-            self.slider.blockSignals(False)
+        self.slider.blockSignals(True)
+        if self.mode == "discrete":
+            if self._values:
+                index = min(range(len(self._values)), key=lambda idx: abs(self._values[idx] - value))
+                self.slider.setValue(index)
+        else:
+            span = self._maximum - self._minimum
+            clamped = self._clamp_continuous_value(value)
+            slider_value = 0 if span <= 0 else int(round(((clamped - self._minimum) / span) * 1000))
+            self.slider.setValue(slider_value)
+        self.slider.blockSignals(False)
         self.changed.emit()
 
     def current_value(self) -> float | None:
-        if self.any_box.isChecked() or not self._values:
+        if self.any_box.isChecked():
+            return None
+        if self.mode == "continuous":
+            return float(self.spin.value())
+        if not self._values:
             return None
         return float(self.spin.value())
+
+    def _continuous_value_for_slider(self, index: int) -> float:
+        span = self._maximum - self._minimum
+        if span <= 0:
+            return self._minimum
+        raw_value = self._minimum + (index / 1000.0) * span
+        return self._clamp_continuous_value(raw_value)
+
+    def _clamp_continuous_value(self, value: float | None) -> float:
+        candidate = self._minimum if value is None else float(value)
+        if self._step > 0:
+            steps = round((candidate - self._minimum) / self._step)
+            candidate = self._minimum + (steps * self._step)
+        return min(max(candidate, self._minimum), self._maximum)
 
 
 class ResultCustomFilterRow(QWidget):
@@ -362,7 +456,8 @@ class DatasetSetupDialog(QDialog):
 
         self.setWindowTitle("Dataset setup")
         self.setModal(True)
-        self.resize(980, 760)
+        self.setMinimumSize(720, 540)
+        self.resize(920, 700)
 
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
@@ -378,22 +473,43 @@ class DatasetSetupDialog(QDialog):
             error_box = QTextEdit()
             error_box.setReadOnly(True)
             error_box.setPlainText(self.error_text)
-            error_box.setMinimumHeight(90)
+            error_box.setMinimumHeight(72)
             error_box.setMaximumHeight(120)
             layout.addWidget(error_box)
 
+        self.import_type_combo = QComboBox()
+        self.import_type_combo.addItem("Per-user votes (raw classifications export)", "per_user_votes")
+        self.import_type_combo.addItem("Per-video summary (Track/Cascade votes per video)", "per_video_summary")
+        saved_import_type = self.saved_mapping.import_type or infer_import_type(workspace.raw_dir, self.saved_mapping)
+        saved_index = self.import_type_combo.findData(saved_import_type)
+        if saved_index >= 0:
+            self.import_type_combo.setCurrentIndex(saved_index)
+        import_type_form = QFormLayout()
+        import_type_form.addRow("Setup type", self.import_type_combo)
+        layout.addLayout(import_type_form)
+
         file_group = QGroupBox("File roles")
         file_group_layout = QVBoxLayout(file_group)
-        file_form = QFormLayout()
         self.classifications_file_combo = self._build_file_combo("classifications")
         self.truth_file_combo = self._build_file_combo("truth")
         self.subjects_file_combo = self._build_file_combo("subjects", optional=True)
         self.workflows_file_combo = self._build_file_combo("workflows", optional=True)
-        file_form.addRow("Classifications file", self.classifications_file_combo)
-        file_form.addRow("Truth/prepared table", self.truth_file_combo)
-        file_form.addRow("Subjects file", self.subjects_file_combo)
-        file_form.addRow("Workflows file", self.workflows_file_combo)
-        file_group_layout.addLayout(file_form)
+        self.summary_file_combo = self._build_file_combo("prepared_subject_table")
+
+        self.per_user_file_panel = QWidget()
+        per_user_file_form = QFormLayout(self.per_user_file_panel)
+        per_user_file_form.addRow("Classifications file", self.classifications_file_combo)
+        per_user_file_form.addRow("Truth/prepared table", self.truth_file_combo)
+        per_user_file_form.addRow("Subjects file", self.subjects_file_combo)
+        per_user_file_form.addRow("Workflows file", self.workflows_file_combo)
+        file_group_layout.addWidget(self.per_user_file_panel)
+
+        self.per_video_file_panel = QWidget()
+        per_video_file_form = QFormLayout(self.per_video_file_panel)
+        per_video_file_form.addRow("Video summary file", self.summary_file_combo)
+        per_video_file_form.addRow("Truth/prepared table", self.truth_file_combo)
+        file_group_layout.addWidget(self.per_video_file_panel)
+
         add_files_row = QHBoxLayout()
         add_files_button = QPushButton("Add missing files…")
         add_files_button.clicked.connect(self.add_missing_files)
@@ -403,15 +519,31 @@ class DatasetSetupDialog(QDialog):
         layout.addWidget(file_group)
 
         column_group = QGroupBox("Column mapping")
-        column_form = QFormLayout(column_group)
+        column_group_layout = QVBoxLayout(column_group)
         self.annotations_column_combo = QComboBox()
         self.classification_subject_column_combo = QComboBox()
         self.truth_label_column_combo = QComboBox()
         self.truth_subject_column_combo = QComboBox()
-        column_form.addRow("Annotations column", self.annotations_column_combo)
-        column_form.addRow("Classification subject-id column", self.classification_subject_column_combo)
-        column_form.addRow("Truth label column", self.truth_label_column_combo)
-        column_form.addRow("Truth subject-id column", self.truth_subject_column_combo)
+        self.summary_track_votes_column_combo = QComboBox()
+        self.summary_cascade_votes_column_combo = QComboBox()
+        self.summary_track_ratio_column_combo = QComboBox()
+
+        self.per_user_column_panel = QWidget()
+        per_user_column_form = QFormLayout(self.per_user_column_panel)
+        per_user_column_form.addRow("Annotations column", self.annotations_column_combo)
+        per_user_column_form.addRow("Classification subject-id column", self.classification_subject_column_combo)
+        per_user_column_form.addRow("Truth label column", self.truth_label_column_combo)
+        per_user_column_form.addRow("Truth subject-id column", self.truth_subject_column_combo)
+        column_group_layout.addWidget(self.per_user_column_panel)
+
+        self.per_video_column_panel = QWidget()
+        per_video_column_form = QFormLayout(self.per_video_column_panel)
+        per_video_column_form.addRow("Track votes column", self.summary_track_votes_column_combo)
+        per_video_column_form.addRow("Cascade votes column", self.summary_cascade_votes_column_combo)
+        per_video_column_form.addRow("Track ratio column", self.summary_track_ratio_column_combo)
+        per_video_column_form.addRow("Truth label column", self.truth_label_column_combo)
+        per_video_column_form.addRow("Video/subject id column", self.truth_subject_column_combo)
+        column_group_layout.addWidget(self.per_video_column_panel)
         layout.addWidget(column_group)
 
         preview_group = QGroupBox("File preview")
@@ -421,6 +553,7 @@ class DatasetSetupDialog(QDialog):
         self.preview_role_combo = QComboBox()
         self.preview_role_combo.addItem("Classifications file", "classifications")
         self.preview_role_combo.addItem("Truth/prepared table", "truth")
+        self.preview_role_combo.addItem("Video summary file", "prepared_subject_table")
         self.preview_role_combo.addItem("Subjects file", "subjects")
         self.preview_role_combo.addItem("Workflows file", "workflows")
         self.preview_role_combo.currentIndexChanged.connect(self.refresh_preview_table)
@@ -436,7 +569,7 @@ class DatasetSetupDialog(QDialog):
         self.preview_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.preview_table.setSelectionMode(QTableWidget.NoSelection)
         self.preview_table.verticalHeader().setVisible(False)
-        self.preview_table.setMinimumHeight(180)
+        self.preview_table.setMinimumHeight(140)
         preview_layout.addWidget(self.preview_table)
         layout.addWidget(preview_group, stretch=1)
 
@@ -450,12 +583,9 @@ class DatasetSetupDialog(QDialog):
         category_form.addRow("Cascade value", self.cascade_value_input)
         layout.addWidget(category_group)
 
-        note = QLabel(
-            f"Dataset raw folder: {workspace.raw_dir}\n"
-            "If the classifications export is genuinely missing, add it to this folder first."
-        )
-        note.setWordWrap(True)
-        layout.addWidget(note)
+        self.note_label = QLabel()
+        self.note_label.setWordWrap(True)
+        layout.addWidget(self.note_label)
 
         button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         button_box.button(QDialogButtonBox.Ok).setText("Save and retry")
@@ -463,11 +593,13 @@ class DatasetSetupDialog(QDialog):
         button_box.rejected.connect(self.reject)
         layout.addWidget(button_box)
 
+        self.import_type_combo.currentIndexChanged.connect(self.refresh_mode_ui)
         self.classifications_file_combo.currentIndexChanged.connect(self.refresh_column_options)
         self.truth_file_combo.currentIndexChanged.connect(self.refresh_column_options)
+        self.summary_file_combo.currentIndexChanged.connect(self.refresh_column_options)
         self.subjects_file_combo.currentIndexChanged.connect(self.refresh_preview_table)
         self.workflows_file_combo.currentIndexChanged.connect(self.refresh_preview_table)
-        self.refresh_column_options()
+        self.refresh_mode_ui()
 
     def _build_file_combo(self, role: str, optional: bool = False) -> QComboBox:
         combo = QComboBox()
@@ -482,6 +614,19 @@ class DatasetSetupDialog(QDialog):
         return combo
 
     def _best_candidate_path(self, role: str) -> str:
+        if role == "prepared_subject_table":
+            path = getattr(self.saved_mapping, "prepared_subject_table", None)
+            if path:
+                return str(path)
+            discovered = next(
+                (
+                    candidate.relative_path
+                    for candidate in self.candidates
+                    if {"tracks", "cascades", "interaction type"}.issubset({column.strip().lower() for column in candidate.columns})
+                ),
+                "",
+            )
+            return discovered
         best_path = ""
         best_score = 0
         for candidate in self.candidates:
@@ -494,6 +639,12 @@ class DatasetSetupDialog(QDialog):
     def _columns_for_file(self, relative_path: str) -> list[str]:
         candidate = self.candidate_map.get(relative_path)
         return candidate.columns if candidate is not None else []
+
+    def _normalized_columns_for_file(self, relative_path: str) -> set[str]:
+        return {
+            column.strip().lower().replace(" ", "_")
+            for column in self._columns_for_file(relative_path)
+        }
 
     def _set_column_combo(self, combo: QComboBox, columns: list[str], current: str | None) -> None:
         combo.blockSignals(True)
@@ -511,10 +662,47 @@ class DatasetSetupDialog(QDialog):
         combo_map = {
             "classifications": self.classifications_file_combo,
             "truth": self.truth_file_combo,
+            "prepared_subject_table": self.summary_file_combo,
             "subjects": self.subjects_file_combo,
             "workflows": self.workflows_file_combo,
         }
         return combo_map[role]
+
+    def selected_import_type(self) -> str:
+        value = self.import_type_combo.currentData()
+        return str(value or "per_user_votes")
+
+    def refresh_mode_ui(self) -> None:
+        is_per_video = self.selected_import_type() == "per_video_summary"
+        self.per_user_file_panel.setVisible(not is_per_video)
+        self.per_video_file_panel.setVisible(is_per_video)
+        self.per_user_column_panel.setVisible(not is_per_video)
+        self.per_video_column_panel.setVisible(is_per_video)
+        if is_per_video:
+            self.note_label.setText(
+                f"Dataset raw folder: {self.workspace.raw_dir}\n"
+                "Use this mode for one file that already has Track and Cascade vote counts per video, plus truth if available."
+            )
+        else:
+            self.note_label.setText(
+                f"Dataset raw folder: {self.workspace.raw_dir}\n"
+                "Use this mode for raw per-user classifications exports. If the classifications export is missing, add it here first."
+            )
+
+        self.preview_role_combo.blockSignals(True)
+        video_index = self.preview_role_combo.findData("prepared_subject_table")
+        class_index = self.preview_role_combo.findData("classifications")
+        if video_index >= 0:
+            self.preview_role_combo.model().item(video_index).setEnabled(is_per_video)
+        if class_index >= 0:
+            self.preview_role_combo.model().item(class_index).setEnabled(not is_per_video)
+        current_role = str(self.preview_role_combo.currentData() or "classifications")
+        if is_per_video and current_role == "classifications" and video_index >= 0:
+            self.preview_role_combo.setCurrentIndex(video_index)
+        elif not is_per_video and current_role == "prepared_subject_table" and class_index >= 0:
+            self.preview_role_combo.setCurrentIndex(class_index)
+        self.preview_role_combo.blockSignals(False)
+        self.refresh_column_options()
 
     def _preview_dataframe(self, relative_path: str) -> pd.DataFrame:
         if not relative_path:
@@ -565,12 +753,14 @@ class DatasetSetupDialog(QDialog):
         current_values = {
             "classifications": self._selected_data(self.classifications_file_combo),
             "truth": self._selected_data(self.truth_file_combo),
+            "prepared_subject_table": self._selected_data(self.summary_file_combo),
             "subjects": self._selected_data(self.subjects_file_combo),
             "workflows": self._selected_data(self.workflows_file_combo),
         }
         for role, combo, optional in [
             ("classifications", self.classifications_file_combo, False),
             ("truth", self.truth_file_combo, False),
+            ("prepared_subject_table", self.summary_file_combo, False),
             ("subjects", self.subjects_file_combo, True),
             ("workflows", self.workflows_file_combo, True),
         ]:
@@ -585,8 +775,7 @@ class DatasetSetupDialog(QDialog):
                 if index >= 0:
                     combo.setCurrentIndex(index)
             combo.blockSignals(False)
-        self.refresh_column_options()
-        self.refresh_preview_table()
+        self.refresh_mode_ui()
 
     def add_missing_files(self) -> None:
         file_names, _ = QFileDialog.getOpenFileNames(
@@ -611,7 +800,9 @@ class DatasetSetupDialog(QDialog):
 
     def refresh_column_options(self) -> None:
         classification_path = self.classifications_file_combo.currentData() or ""
+        summary_path = self.summary_file_combo.currentData() or ""
         truth_path = self.truth_file_combo.currentData() or ""
+        active_vote_source = summary_path if self.selected_import_type() == "per_video_summary" else classification_path
         self._set_column_combo(
             self.annotations_column_combo,
             self._columns_for_file(classification_path),
@@ -619,8 +810,23 @@ class DatasetSetupDialog(QDialog):
         )
         self._set_column_combo(
             self.classification_subject_column_combo,
-            self._columns_for_file(classification_path),
+            self._columns_for_file(active_vote_source),
             self.saved_mapping.classification_subject_ids_column,
+        )
+        self._set_column_combo(
+            self.summary_track_votes_column_combo,
+            self._columns_for_file(summary_path),
+            self.saved_mapping.summary_track_votes_column,
+        )
+        self._set_column_combo(
+            self.summary_cascade_votes_column_combo,
+            self._columns_for_file(summary_path),
+            self.saved_mapping.summary_cascade_votes_column,
+        )
+        self._set_column_combo(
+            self.summary_track_ratio_column_combo,
+            self._columns_for_file(summary_path),
+            self.saved_mapping.summary_track_ratio_column,
         )
         self._set_column_combo(
             self.truth_label_column_combo,
@@ -641,29 +847,60 @@ class DatasetSetupDialog(QDialog):
         return None
 
     def build_mapping(self) -> InputMappingConfig:
+        import_type = self.selected_import_type()
         return InputMappingConfig(
-            classifications=self._selected_data(self.classifications_file_combo),
+            import_type=import_type,
+            classifications=self._selected_data(self.summary_file_combo)
+            if import_type == "per_video_summary"
+            else self._selected_data(self.classifications_file_combo),
             truth=self._selected_data(self.truth_file_combo),
             subjects=self._selected_data(self.subjects_file_combo),
             workflows=self._selected_data(self.workflows_file_combo),
-            prepared_subject_table=None,
-            classification_annotations_column=self._selected_data(self.annotations_column_combo),
+            prepared_subject_table=self._selected_data(self.summary_file_combo) if import_type == "per_video_summary" else None,
+            classification_annotations_column=(
+                None if import_type == "per_video_summary" else self._selected_data(self.annotations_column_combo)
+            ),
             classification_subject_ids_column=self._selected_data(self.classification_subject_column_combo),
             truth_label_column=self._selected_data(self.truth_label_column_combo),
             truth_subject_id_column=self._selected_data(self.truth_subject_column_combo),
             truth_track_value=self.track_value_input.text().strip() or None,
             truth_cascade_value=self.cascade_value_input.text().strip() or None,
+            summary_track_votes_column=self._selected_data(self.summary_track_votes_column_combo),
+            summary_cascade_votes_column=self._selected_data(self.summary_cascade_votes_column_combo),
+            summary_track_ratio_column=self._selected_data(self.summary_track_ratio_column_combo),
         )
 
     def accept(self) -> None:
         mapping = self.build_mapping()
-        if mapping.classifications is None and not self._best_candidate_path("classifications"):
-            QMessageBox.information(
-                self,
-                "Classifications file needed",
-                "This dataset still needs the raw classifications export. Add or choose that file before retrying.",
-            )
-            return
+        if mapping.import_type == "per_video_summary":
+            if mapping.classifications is None and not self._best_candidate_path("truth"):
+                QMessageBox.information(
+                    self,
+                    "Video summary file needed",
+                    "Choose the per-video summary file with Track and Cascade vote columns before retrying.",
+                )
+                return
+            summary_path = mapping.classifications or self._best_candidate_path("prepared_subject_table")
+            normalized_columns = self._normalized_columns_for_file(summary_path)
+            track_override = mapping.summary_track_votes_column or ""
+            cascade_override = mapping.summary_cascade_votes_column or ""
+            has_track = bool(track_override) or bool(normalized_columns & {hint.replace(" ", "_") for hint in SUMMARY_TRACK_COLUMN_HINTS})
+            has_cascade = bool(cascade_override) or bool(normalized_columns & {hint.replace(" ", "_") for hint in SUMMARY_CASCADE_COLUMN_HINTS})
+            if not has_track or not has_cascade:
+                QMessageBox.information(
+                    self,
+                    "Track/Cascade vote columns needed",
+                    "Choose a video summary file that includes Track and Cascade vote counts, or map those columns explicitly below.",
+                )
+                return
+        else:
+            if mapping.classifications is None and not self._best_candidate_path("classifications"):
+                QMessageBox.information(
+                    self,
+                    "Classifications file needed",
+                    "This dataset still needs the raw classifications export. Add or choose that file before retrying.",
+                )
+                return
         if mapping.truth is None and not self._best_candidate_path("truth"):
             QMessageBox.information(
                 self,
@@ -705,6 +942,7 @@ class MainWindow(QMainWindow):
         self.filtered_frame = pd.DataFrame()
         self.custom_result_filters: list[ResultCustomFilterRow] = []
         self.result_filter_widgets: dict[str, QWidget] = {}
+        self.result_filter_modes: dict[str, str] = {}
         self._refreshing_results_filters = False
         self.update_status: dict[str, object] = {}
         self.analysis_thread: QThread | None = None
@@ -719,8 +957,8 @@ class MainWindow(QMainWindow):
         self.results_refresh_timer.timeout.connect(self.refresh_results_table)
 
         self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
-        self.setMinimumSize(1040, 720)
-        self.resize(1360, 860)
+        self.setMinimumSize(980, 700)
+        self.resize(1380, 900)
 
         icon_path = ROOT / "assets" / "neutrino_icon.png"
         if icon_path.exists():
@@ -746,16 +984,19 @@ class MainWindow(QMainWindow):
     def build_ui(self) -> None:
         central = QWidget()
         root_layout = QVBoxLayout(central)
-        root_layout.setContentsMargins(16, 16, 16, 16)
-        root_layout.setSpacing(12)
+        root_layout.setContentsMargins(14, 14, 14, 14)
+        root_layout.setSpacing(10)
 
         root_layout.addWidget(self.build_header())
 
         self.tabs = QTabWidget()
-        self.tabs.addTab(self.build_library_tab(), "Dataset Library")
-        self.tabs.addTab(self.build_results_tab(), "Results")
-        self.tabs.addTab(self.build_visualization_tab(), "Visualization Studio")
-        self.tabs.addTab(self.build_updates_tab(), "Updates")
+        self.tabs.setUsesScrollButtons(True)
+        self.tabs.setElideMode(Qt.ElideRight)
+        self.tabs.setDocumentMode(True)
+        self.tabs.addTab(self.wrap_tab_content(self.build_library_tab()), "Dataset Library")
+        self.tabs.addTab(self.wrap_tab_content(self.build_results_tab()), "Results")
+        self.tabs.addTab(self.wrap_tab_content(self.build_visualization_tab()), "Visualization Studio")
+        self.tabs.addTab(self.wrap_tab_content(self.build_updates_tab()), "Updates")
         root_layout.addWidget(self.tabs, stretch=1)
 
         self.setCentralWidget(central)
@@ -765,6 +1006,16 @@ class MainWindow(QMainWindow):
         refresh_action = QAction("Refresh datasets", self)
         refresh_action.triggered.connect(self.refresh_workspaces)
         self.addAction(refresh_action)
+
+    def wrap_tab_content(self, widget: QWidget) -> QScrollArea:
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.NoFrame)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        area.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        area.setWidget(widget)
+        return area
 
     def build_header(self) -> QWidget:
         panel = QWidget()
@@ -785,23 +1036,29 @@ class MainWindow(QMainWindow):
 
         controls_layout.addWidget(QLabel("Dataset"), 0, 0)
         self.workspace_combo = QComboBox()
-        self.workspace_combo.setMinimumWidth(260)
+        self.workspace_combo.setMinimumWidth(220)
         self.workspace_combo.currentIndexChanged.connect(self.on_workspace_changed)
         controls_layout.addWidget(self.workspace_combo, 0, 1, 1, 3)
+        controls_layout.setColumnStretch(1, 1)
+        controls_layout.setColumnStretch(4, 1)
 
         self.run_button = QPushButton("Run analysis")
+        self.run_button.setMinimumWidth(118)
         self.run_button.clicked.connect(self.run_analysis)
         controls_layout.addWidget(self.run_button, 1, 1)
 
         setup_button = QPushButton("Dataset setup")
+        setup_button.setMinimumWidth(118)
         setup_button.clicked.connect(self.configure_current_dataset)
         controls_layout.addWidget(setup_button, 1, 2)
 
         refresh_button = QPushButton("Refresh")
+        refresh_button.setMinimumWidth(96)
         refresh_button.clicked.connect(self.refresh_workspaces)
         controls_layout.addWidget(refresh_button, 1, 3)
 
         self.results_button = QPushButton("Open results")
+        self.results_button.setMinimumWidth(118)
         self.results_button.clicked.connect(self.open_results_tab)
         controls_layout.addWidget(self.results_button, 1, 4)
 
@@ -811,7 +1068,8 @@ class MainWindow(QMainWindow):
     def build_library_tab(self) -> QWidget:
         widget = QWidget()
         layout = QVBoxLayout(widget)
-        layout.setSpacing(12)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(10)
 
         self.dataset_summary_label = QLabel("No dataset selected.")
         layout.addWidget(self.dataset_summary_label)
@@ -829,6 +1087,7 @@ class MainWindow(QMainWindow):
         self.library_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.library_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.library_table.itemSelectionChanged.connect(self.sync_workspace_from_library)
+        self.library_table.setMinimumHeight(320)
         layout.addWidget(self.library_table, stretch=1)
 
         button_row = QHBoxLayout()
@@ -859,7 +1118,8 @@ class MainWindow(QMainWindow):
     def build_results_tab(self) -> QWidget:
         widget = QWidget()
         layout = QVBoxLayout(widget)
-        layout.setSpacing(12)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(10)
 
         explorer_group = QGroupBox("Analysis Explorer")
         explorer_layout = QVBoxLayout(explorer_group)
@@ -907,6 +1167,7 @@ class MainWindow(QMainWindow):
         control_grid.addWidget(self.results_search, 3, 0, 1, 4)
 
         export_rows_button = QPushButton("Export rows")
+        export_rows_button.setMinimumWidth(110)
         export_rows_button.clicked.connect(self.export_filtered_results)
         control_grid.addWidget(export_rows_button, 3, 4)
         explorer_layout.addLayout(control_grid)
@@ -949,11 +1210,14 @@ class MainWindow(QMainWindow):
         filter_layout.addWidget(self.results_quick_filter_container)
 
         filter_button_row = QHBoxLayout()
+        filter_button_row.setSpacing(8)
         add_filter_button = QPushButton("Add filter")
+        add_filter_button.setMinimumWidth(100)
         add_filter_button.clicked.connect(self.add_custom_result_filter)
         filter_button_row.addWidget(add_filter_button)
 
         clear_filter_button = QPushButton("Clear filters")
+        clear_filter_button.setMinimumWidth(100)
         clear_filter_button.clicked.connect(self.clear_custom_result_filters)
         filter_button_row.addWidget(clear_filter_button)
         filter_button_row.addStretch(1)
@@ -962,7 +1226,8 @@ class MainWindow(QMainWindow):
         self.results_custom_filter_scroll = QScrollArea()
         self.results_custom_filter_scroll.setWidgetResizable(True)
         self.results_custom_filter_scroll.setFrameShape(QFrame.NoFrame)
-        self.results_custom_filter_scroll.setMaximumHeight(150)
+        self.results_custom_filter_scroll.setMinimumHeight(88)
+        self.results_custom_filter_scroll.setMaximumHeight(230)
         self.results_custom_filter_container = QWidget()
         self.results_custom_filter_layout = QVBoxLayout(self.results_custom_filter_container)
         self.results_custom_filter_layout.setContentsMargins(0, 0, 0, 0)
@@ -979,7 +1244,8 @@ class MainWindow(QMainWindow):
         self.results_filter_scroll = QScrollArea()
         self.results_filter_scroll.setWidgetResizable(True)
         self.results_filter_scroll.setFrameShape(QFrame.NoFrame)
-        self.results_filter_scroll.setMaximumHeight(132)
+        self.results_filter_scroll.setMinimumHeight(112)
+        self.results_filter_scroll.setMaximumHeight(260)
         self.results_filter_container = QWidget()
         self.results_filter_form = QFormLayout(self.results_filter_container)
         self.results_filter_form.setContentsMargins(0, 0, 0, 0)
@@ -995,8 +1261,9 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(explorer_group)
 
-        splitter = QSplitter()
+        splitter = QSplitter(Qt.Horizontal)
         splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(10)
 
         self.results_model = DataFrameTableModel()
         self.results_view = QTableView()
@@ -1015,6 +1282,7 @@ class MainWindow(QMainWindow):
         detail_layout.setSpacing(10)
 
         self.results_output_tabs = QTabWidget()
+        self.results_output_tabs.setDocumentMode(True)
 
         details_tab = QWidget()
         details_layout = QVBoxLayout(details_tab)
@@ -1045,8 +1313,8 @@ class MainWindow(QMainWindow):
         self.results_chart_label = QLabel("Pick a family to explore its cutoffs, variables, and metrics here.")
         self.results_chart_label.setAlignment(Qt.AlignCenter)
         self.results_chart_label.setWordWrap(True)
-        self.results_chart_label.setMinimumHeight(260)
-        self.results_chart_label.setMinimumWidth(420)
+        self.results_chart_label.setMinimumHeight(220)
+        self.results_chart_label.setMinimumWidth(300)
         self.results_chart_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.results_chart_label.setStyleSheet("border: 1px solid #d1d5db; background: #f8fafc; padding: 10px;")
         self.results_chart_scroll.setWidget(self.results_chart_label)
@@ -1080,8 +1348,8 @@ class MainWindow(QMainWindow):
         self.result_image = QLabel("No confusion matrix selected.")
         self.result_image.setAlignment(Qt.AlignCenter)
         self.result_image.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.result_image.setMinimumHeight(260)
-        self.result_image.setMinimumWidth(420)
+        self.result_image.setMinimumHeight(220)
+        self.result_image.setMinimumWidth(300)
         self.result_image.setStyleSheet("border: 1px solid #d1d5db; background: #f8fafc; padding: 10px;")
         self.result_image_scroll.setWidget(self.result_image)
         matrix_layout.addWidget(self.result_image_scroll, stretch=1)
@@ -1104,6 +1372,7 @@ class MainWindow(QMainWindow):
         splitter.addWidget(detail_panel)
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
+        splitter.setHandleWidth(10)
 
         layout.addWidget(splitter, stretch=1)
         return widget
@@ -1111,7 +1380,8 @@ class MainWindow(QMainWindow):
     def build_updates_tab(self) -> QWidget:
         widget = QWidget()
         layout = QVBoxLayout(widget)
-        layout.setSpacing(12)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(10)
 
         settings_group = QGroupBox("Update channel")
         settings_form = QFormLayout(settings_group)
@@ -1386,6 +1656,10 @@ class MainWindow(QMainWindow):
             "subset_group",
             "count_unit",
             "threshold",
+            "minimum_total_votes_required",
+            "minimum_vote_margin_required",
+            "bayesian_prior_strength",
+            "vote_gate_type",
             "classification_depth",
             "raw_classification_cap_per_video",
             "user_z_threshold",
@@ -1585,9 +1859,16 @@ class MainWindow(QMainWindow):
     def family_filter_columns(self, frame: pd.DataFrame) -> list[str]:
         if frame.empty:
             return []
+        family_name = ""
+        if "method_family" in frame.columns:
+            families = frame["method_family"].dropna().astype(str).unique().tolist()
+            if len(families) == 1:
+                family_name = families[0]
         dynamic_columns = []
         for column in frame.columns:
             if column in RESULT_FILTER_EXCLUDED or column in RESULT_METRIC_COLUMNS:
+                continue
+            if family_name == "Summary Export Margin-Gated Majority Vote" and column == "minimum_vote_margin_required":
                 continue
             unique_values = frame[column].dropna().unique()
             if len(unique_values) <= 1:
@@ -1601,6 +1882,15 @@ class MainWindow(QMainWindow):
         while self.results_filter_form.rowCount():
             self.results_filter_form.removeRow(0)
         self.result_filter_widgets = {}
+        self.result_filter_modes = {}
+
+    def supports_live_threshold_control(self, frame: pd.DataFrame) -> bool:
+        family_name = self.results_family_combo.currentText().strip()
+        return (
+            self.active_result_source_key() == "catalog"
+            and family_name not in {"", "(all families)"}
+            and supports_live_threshold(frame, self.catalog_bundle.predictions)
+        )
 
     def populate_results_filter_widgets(self, frame: pd.DataFrame) -> None:
         current_values: dict[str, object] = {}
@@ -1616,13 +1906,27 @@ class MainWindow(QMainWindow):
             self.results_filter_form.addRow(QLabel("Add a family or custom filter first, then tune the remaining variables here."))
             return
 
+        use_live_threshold = self.supports_live_threshold_control(frame)
         for column in columns:
             series = frame[column]
-            if pd.api.types.is_numeric_dtype(series) or to_numeric_series(series).notna().sum() == len(series.dropna()):
+            if column == "threshold" and use_live_threshold:
+                numeric_series = to_numeric_series(series).dropna()
+                widget = NumericFilterControl()
+                if not numeric_series.empty:
+                    min_value = float(numeric_series.min())
+                    max_value = float(numeric_series.max())
+                    default_value = current_values.get(column)
+                    selected = float(default_value) if isinstance(default_value, float) else float(numeric_series.median())
+                    step = 1.0 if all(float(value).is_integer() for value in numeric_series.tolist()) else 0.01
+                    widget.set_range(min_value, max_value, selected, step=step, allow_any=False)
+                widget.changed.connect(self.schedule_results_refresh)
+                self.result_filter_modes[column] = "live_threshold"
+            elif pd.api.types.is_numeric_dtype(series) or to_numeric_series(series).notna().sum() == len(series.dropna()):
                 numeric_values = sorted({float(value) for value in to_numeric_series(series).dropna().tolist()})
                 widget = NumericFilterControl()
                 widget.set_values(numeric_values, current=current_values.get(column) if isinstance(current_values.get(column), float) else None)
                 widget.changed.connect(self.schedule_results_refresh)
+                self.result_filter_modes[column] = "exact"
             else:
                 widget = QComboBox()
                 values = ["(all)"] + sorted(series.dropna().astype(str).unique().tolist())
@@ -1631,26 +1935,39 @@ class MainWindow(QMainWindow):
                 if previous in values:
                     widget.setCurrentText(previous)
                 widget.currentIndexChanged.connect(self.schedule_results_refresh)
+                self.result_filter_modes[column] = "exact"
             self.result_filter_widgets[column] = widget
-            self.results_filter_form.addRow(column.replace("_", " ").title(), widget)
+            label_text = column.replace("_", " ").title()
+            if self.result_filter_modes.get(column) == "live_threshold":
+                label_text += " (Live)"
+            self.results_filter_form.addRow(label_text, widget)
 
     def filtered_results_frame(self) -> pd.DataFrame:
         frame = self.base_filtered_results_frame()
         if frame.empty:
             return frame
 
+        live_threshold: float | None = None
         for column, widget in self.result_filter_widgets.items():
             if column not in frame.columns:
                 continue
+            mode = self.result_filter_modes.get(column, "exact")
             if isinstance(widget, QComboBox):
                 selected = widget.currentText().strip()
                 if selected and selected != "(all)":
                     frame = frame[frame[column].astype(str) == selected].copy()
             elif isinstance(widget, NumericFilterControl):
                 selected_value = widget.current_value()
-                if selected_value is not None:
+                if mode == "live_threshold":
+                    live_threshold = selected_value
+                elif selected_value is not None:
                     numeric = to_numeric_series(frame[column])
                     frame = frame[np.isclose(numeric, selected_value, atol=1e-9, equal_nan=False)].copy()
+
+        if live_threshold is not None and not frame.empty:
+            derived = build_live_threshold_rows(frame, self.catalog_bundle.predictions, live_threshold)
+            if not derived.empty:
+                frame = derived
 
         search_text = self.results_search.text().strip().lower()
         if search_text and not frame.empty:
@@ -1696,6 +2013,9 @@ class MainWindow(QMainWindow):
         candidates: list[str] = []
         numeric_priority = [
             "threshold",
+            "minimum_total_votes_required",
+            "minimum_vote_margin_required",
+            "bayesian_prior_strength",
             "classification_depth",
             "raw_classification_cap_per_video",
             "user_z_threshold",
@@ -2018,9 +2338,12 @@ class MainWindow(QMainWindow):
                 "Then use Variant controls to tune cutoffs and other variables."
             )
         else:
+            live_note = ""
+            if "threshold" in self.result_filter_modes and self.result_filter_modes["threshold"] == "live_threshold":
+                live_note = " Threshold changes update the current family live."
             self.results_info_label.setText(
                 f"{len(self.filtered_frame)} rows shown from {source_key}{family_suffix}. "
-                "Use the right-side tabs to preview, retitle, and export the chart or matrix."
+                f"Use the right-side tabs to preview, retitle, and export the chart or matrix.{live_note}"
             )
         self.current_result_row = pd.Series(dtype=object)
         self.result_detail_text.setPlainText("")

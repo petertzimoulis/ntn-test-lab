@@ -22,6 +22,7 @@ class InputFiles:
 
 @dataclass(frozen=True)
 class InputMappingConfig:
+    import_type: str | None = None
     classifications: str | None = None
     truth: str | None = None
     subjects: str | None = None
@@ -33,6 +34,9 @@ class InputMappingConfig:
     truth_subject_id_column: str | None = None
     truth_track_value: str | None = None
     truth_cascade_value: str | None = None
+    summary_track_votes_column: str | None = None
+    summary_cascade_votes_column: str | None = None
+    summary_track_ratio_column: str | None = None
 
 
 @dataclass(frozen=True)
@@ -92,6 +96,7 @@ def load_input_mapping_config(raw_dir: Path) -> InputMappingConfig:
     if not isinstance(payload, dict):
         return InputMappingConfig()
     return InputMappingConfig(
+        import_type=str(payload.get("import_type") or "") or None,
         classifications=str(payload.get("classifications") or "") or None,
         truth=str(payload.get("truth") or "") or None,
         subjects=str(payload.get("subjects") or "") or None,
@@ -103,6 +108,9 @@ def load_input_mapping_config(raw_dir: Path) -> InputMappingConfig:
         truth_subject_id_column=str(payload.get("truth_subject_id_column") or "") or None,
         truth_track_value=str(payload.get("truth_track_value") or "") or None,
         truth_cascade_value=str(payload.get("truth_cascade_value") or "") or None,
+        summary_track_votes_column=str(payload.get("summary_track_votes_column") or "") or None,
+        summary_cascade_votes_column=str(payload.get("summary_cascade_votes_column") or "") or None,
+        summary_track_ratio_column=str(payload.get("summary_track_ratio_column") or "") or None,
     )
 
 
@@ -110,6 +118,7 @@ def save_input_mapping_config(raw_dir: Path, config: InputMappingConfig) -> None
     save_json_file(
         input_mapping_config_path(raw_dir),
         {
+            "import_type": config.import_type or "",
             "classifications": config.classifications or "",
             "truth": config.truth or "",
             "subjects": config.subjects or "",
@@ -121,12 +130,20 @@ def save_input_mapping_config(raw_dir: Path, config: InputMappingConfig) -> None
             "truth_subject_id_column": config.truth_subject_id_column or "",
             "truth_track_value": config.truth_track_value or "",
             "truth_cascade_value": config.truth_cascade_value or "",
+            "summary_track_votes_column": config.summary_track_votes_column or "",
+            "summary_cascade_votes_column": config.summary_cascade_votes_column or "",
+            "summary_track_ratio_column": config.summary_track_ratio_column or "",
         },
     )
 
 
 def normalize_column_name(name: Any) -> str:
     return re.sub(r"[^a-z0-9]+", "_", str(name).strip().lower()).strip("_")
+
+
+NORMALIZED_TRACK_COUNT_CANDIDATES = {normalize_column_name(candidate) for candidate in TRACK_COUNT_CANDIDATES}
+NORMALIZED_CASCADE_COUNT_CANDIDATES = {normalize_column_name(candidate) for candidate in CASCADE_COUNT_CANDIDATES}
+NORMALIZED_TRUTH_LABEL_CANDIDATES = {normalize_column_name(candidate) for candidate in TRUTH_LABEL_CANDIDATES}
 
 
 def find_column(df: pd.DataFrame, candidates: list[str]) -> str | None:
@@ -136,6 +153,10 @@ def find_column(df: pd.DataFrame, candidates: list[str]) -> str | None:
         if match is not None:
             return match
     return None
+
+
+def _headers_contain_any(headers: set[str], normalized_candidates: set[str]) -> bool:
+    return any(candidate in headers for candidate in normalized_candidates)
 
 
 def read_table_header(path: Path) -> set[str]:
@@ -209,9 +230,9 @@ def score_file_role(path: Path, headers: set[str], role: str) -> int:
         if "workflow" in name:
             score += 20
     elif role == "truth":
-        if "interaction_type" in headers:
+        if _headers_contain_any(headers, NORMALIZED_TRUTH_LABEL_CANDIDATES):
             score += 150
-        if {"tracks", "cascades", "interaction_type"}.issubset(headers):
+        if has_preaggregated_vote_summary_headers(headers) and _headers_contain_any(headers, NORMALIZED_TRUTH_LABEL_CANDIDATES):
             score += 40
         if {"interaction_type", "subject_id"}.issubset(headers):
             score += 35
@@ -230,13 +251,16 @@ def discover_prepared_subject_table(raw_dir: Path) -> Path | None:
             headers = read_table_header(path)
         except Exception:
             continue
-        if {"tracks", "cascades", "interaction_type"}.issubset(headers):
+        if has_preaggregated_vote_summary_headers(headers):
             return path
     return None
 
 
 def has_preaggregated_vote_summary_headers(headers: set[str]) -> bool:
-    return {"tracks", "cascades", "interaction_type"}.issubset(headers)
+    return _headers_contain_any(headers, NORMALIZED_TRACK_COUNT_CANDIDATES) and _headers_contain_any(
+        headers,
+        NORMALIZED_CASCADE_COUNT_CANDIDATES,
+    )
 
 
 def has_preaggregated_vote_summary_table(table: pd.DataFrame | None) -> bool:
@@ -244,6 +268,20 @@ def has_preaggregated_vote_summary_table(table: pd.DataFrame | None) -> bool:
         return False
     headers = {normalize_column_name(column) for column in table.columns}
     return has_preaggregated_vote_summary_headers(headers)
+
+
+def infer_import_type(raw_dir: Path, mapping_config: InputMappingConfig | None = None) -> str:
+    config = mapping_config or load_input_mapping_config(raw_dir)
+    if config.import_type in {"per_user_votes", "per_video_summary"}:
+        return str(config.import_type)
+    prepared_subject_table = discover_prepared_subject_table(raw_dir)
+    if prepared_subject_table is not None:
+        headers = read_table_header(prepared_subject_table)
+        if has_preaggregated_vote_summary_headers(headers):
+            configured_classifications = config.classifications or ""
+            if not configured_classifications or configured_classifications == str(prepared_subject_table.relative_to(raw_dir)):
+                return "per_video_summary"
+    return "per_user_votes"
 
 
 def discover_input_files(raw_dir: Path) -> InputFiles:
@@ -256,6 +294,7 @@ def discover_input_files(raw_dir: Path) -> InputFiles:
 
     mapping_config = load_input_mapping_config(raw_dir)
     configured_paths: dict[str, Path] = {}
+    import_type = infer_import_type(raw_dir, mapping_config)
     for role in ("classifications", "truth", "subjects", "workflows", "prepared_subject_table"):
         configured_relative = getattr(mapping_config, role, None)
         if not configured_relative:
@@ -299,7 +338,10 @@ def discover_input_files(raw_dir: Path) -> InputFiles:
     if "classifications" not in best_matches and summary_vote_ready and prepared_subject_table is not None:
         best_matches["classifications"] = (1, prepared_subject_table)
 
-    missing_required = [role for role in ("classifications", "truth") if role not in best_matches]
+    required_roles = ("classifications", "truth")
+    if import_type == "per_video_summary" and summary_vote_ready:
+        required_roles = ("truth",)
+    missing_required = [role for role in required_roles if role not in best_matches]
     if missing_required:
         visible_candidates = ", ".join(str(path.relative_to(raw_dir)) for path in candidate_paths[:8])
         if len(candidate_paths) > 8:
@@ -749,27 +791,33 @@ def merge_votes_with_truth(classifications_df: pd.DataFrame, truth_labels_df: pd
 
 def prepare_preaggregated_vote_summary(
     summary_df: pd.DataFrame,
+    truth_df: pd.DataFrame | None = None,
     truth_label_column: str | None = None,
     truth_subject_id_column: str | None = None,
     truth_track_value: str | None = None,
     truth_cascade_value: str | None = None,
+    summary_track_votes_column: str | None = None,
+    summary_cascade_votes_column: str | None = None,
+    summary_track_ratio_column: str | None = None,
 ) -> pd.DataFrame:
-    prepared_truth = prepare_truth_labels(
-        summary_df,
-        truth_label_column=truth_label_column,
-        truth_subject_id_column=truth_subject_id_column,
-        truth_track_value=truth_track_value,
-        truth_cascade_value=truth_cascade_value,
+    track_column = (
+        summary_track_votes_column
+        if summary_track_votes_column in summary_df.columns
+        else find_column(summary_df, TRACK_COUNT_CANDIDATES)
     )
-    truth_columns = [column for column in ["subject_id", "true_label", "interaction_type", "true_multiclass_label"] if column in prepared_truth.columns]
-    truth_lookup = prepared_truth.loc[:, truth_columns].drop_duplicates("subject_id")
-
-    track_column = find_column(summary_df, TRACK_COUNT_CANDIDATES)
-    cascade_column = find_column(summary_df, CASCADE_COUNT_CANDIDATES)
+    cascade_column = (
+        summary_cascade_votes_column
+        if summary_cascade_votes_column in summary_df.columns
+        else find_column(summary_df, CASCADE_COUNT_CANDIDATES)
+    )
     if track_column is None or cascade_column is None:
         raise ValueError("Summary vote export needs Track and Cascade count columns.")
 
-    ratio_column = find_column(summary_df, TRACK_RATIO_CANDIDATES)
+    ratio_column = (
+        summary_track_ratio_column
+        if summary_track_ratio_column in summary_df.columns
+        else find_column(summary_df, TRACK_RATIO_CANDIDATES)
+    )
     subject_column = truth_subject_id_column if truth_subject_id_column in summary_df.columns else find_column(summary_df, SUBJECT_ID_CANDIDATES)
     if subject_column is None:
         raise ValueError("Summary vote export needs a subject-id column.")
@@ -814,6 +862,39 @@ def prepare_preaggregated_vote_summary(
     summary["max_track_subtype_share"] = pd.NA
     summary["mean_confidence_weight"] = pd.NA
     summary["mean_track_confidence_weight"] = pd.NA
+
+    prepared_truth: pd.DataFrame | None = None
+    truth_sources: list[pd.DataFrame] = []
+    if truth_df is not None:
+        truth_sources.append(truth_df)
+    if truth_df is None or truth_df is not summary_df:
+        truth_sources.append(summary_df)
+
+    last_truth_error: Exception | None = None
+    for truth_source in truth_sources:
+        try:
+            prepared_truth = prepare_truth_labels(
+                truth_source,
+                truth_label_column=truth_label_column,
+                truth_subject_id_column=truth_subject_id_column,
+                truth_track_value=truth_track_value,
+                truth_cascade_value=truth_cascade_value,
+            )
+            break
+        except Exception as exc:
+            last_truth_error = exc
+
+    if prepared_truth is None:
+        if last_truth_error is not None:
+            raise last_truth_error
+        raise ValueError("No usable truth-label source could be prepared for the summary vote export.")
+
+    truth_columns = [
+        column
+        for column in ["subject_id", "true_label", "interaction_type", "true_multiclass_label"]
+        if column in prepared_truth.columns
+    ]
+    truth_lookup = prepared_truth.loc[:, truth_columns].drop_duplicates("subject_id")
     summary = summary.merge(truth_lookup, on="subject_id", how="left")
     summary["has_truth_label"] = summary["true_label"].notna()
     return summary

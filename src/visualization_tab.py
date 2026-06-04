@@ -32,6 +32,13 @@ from PySide6.QtWidgets import (
 )
 
 from .catalog_loader import CatalogBundle
+from .python_workbench import (
+    WORKBENCH_COLUMN_SHORTCUTS,
+    WORKBENCH_SNIPPETS,
+    WORKBENCH_STARTER_CODE,
+    build_workbench_namespace,
+    run_workbench_code,
+)
 from .visualization_studio import (
     DISTRIBUTION_CHART_TYPES,
     FILTER_OPERATORS,
@@ -122,7 +129,7 @@ class VariableControl(QWidget):
         self.mode_combo = QComboBox()
         self.mode_combo.addItems(VARIABLE_REFERENCE_MODES)
         self.mode_combo.currentIndexChanged.connect(self.mappingChanged.emit)
-        self.mode_combo.setMinimumWidth(120)
+        self.mode_combo.setMinimumWidth(96)
         layout.addWidget(self.mode_combo, 0, 3, 1, 2)
 
         self.min_spin = QDoubleSpinBox()
@@ -130,7 +137,7 @@ class VariableControl(QWidget):
         self.min_spin.setRange(-1000000, 1000000)
         self.min_spin.setValue(minimum)
         self.min_spin.valueChanged.connect(self._bounds_changed)
-        self.min_spin.setMinimumWidth(92)
+        self.min_spin.setMinimumWidth(82)
         layout.addWidget(self.min_spin, 1, 1)
 
         self.slider = QSlider(Qt.Horizontal)
@@ -143,12 +150,12 @@ class VariableControl(QWidget):
         self.max_spin.setRange(-1000000, 1000000)
         self.max_spin.setValue(maximum)
         self.max_spin.valueChanged.connect(self._bounds_changed)
-        self.max_spin.setMinimumWidth(92)
+        self.max_spin.setMinimumWidth(82)
         layout.addWidget(self.max_spin, 1, 5)
 
         self.value_label = QLabel()
         self.value_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.value_label.setMinimumWidth(70)
+        self.value_label.setMinimumWidth(58)
         layout.addWidget(self.value_label, 1, 6)
 
         self.set_value(value)
@@ -225,6 +232,8 @@ class VisualizationStudioWidget(QWidget):
 
         self.preview_model = DataFrameTableModel()
         self.distribution_model = DataFrameTableModel()
+        self.python_source_model = DataFrameTableModel()
+        self.python_result_model = DataFrameTableModel()
         self.function_render_timer = QTimer(self)
         self.function_render_timer.setSingleShot(True)
         self.function_render_timer.timeout.connect(self.render_function_graph)
@@ -239,9 +248,11 @@ class VisualizationStudioWidget(QWidget):
     def build_ui(self) -> None:
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
+        layout.setSpacing(10)
 
-        header = QLabel("Use imported tables, filters, and live variable controls to explore formulas and dataset graphs without rerunning analysis.")
+        header = QLabel(
+            "Use imported tables, filters, live variable controls, and a lightweight Python lab to explore results without rerunning analysis."
+        )
         header.setWordWrap(True)
         layout.addWidget(header)
 
@@ -253,9 +264,11 @@ class VisualizationStudioWidget(QWidget):
         self.tabs = QTabWidget()
         self.tabs.setUsesScrollButtons(True)
         self.tabs.setElideMode(Qt.ElideRight)
+        self.tabs.setDocumentMode(True)
         self.tabs.addTab(self.build_function_tab(), "Function Graphs")
         self.tabs.addTab(self.build_dataset_tab(), "Dataset Graphs")
         self.tabs.addTab(self.build_distribution_tab(), "Distribution Designer")
+        self.tabs.addTab(self.build_python_tab(), "Python Lab")
         layout.addWidget(self.tabs, stretch=1)
 
     def create_scroll_area(self, widget: QWidget) -> QScrollArea:
@@ -343,7 +356,7 @@ class VisualizationStudioWidget(QWidget):
         self.formula_editor = QPlainTextEdit()
         self.formula_editor.setPlainText(FORMULA_PRESETS["Bell Curve"])
         self.formula_editor.textChanged.connect(self.refresh_variable_controls)
-        self.formula_editor.setMinimumHeight(110)
+        self.formula_editor.setMinimumHeight(96)
         layout.addWidget(self.formula_editor, stretch=1)
 
         formula_settings = QGridLayout()
@@ -395,7 +408,7 @@ class VisualizationStudioWidget(QWidget):
         layout.addWidget(self.function_error_box)
 
         self.function_image = QLabel()
-        self.configure_preview_label(self.function_image, "Function graph previews update automatically here.", minimum_height=250)
+        self.configure_preview_label(self.function_image, "Function graph previews update automatically here.", minimum_height=220)
         layout.addWidget(self.function_image, stretch=2)
 
         variable_group = QGroupBox("Variable assignments")
@@ -403,7 +416,7 @@ class VisualizationStudioWidget(QWidget):
         self.variable_scroll = QScrollArea()
         self.variable_scroll.setFrameShape(QFrame.NoFrame)
         self.variable_scroll.setWidgetResizable(True)
-        self.variable_scroll.setMinimumHeight(140)
+        self.variable_scroll.setMinimumHeight(120)
         self.variable_container = QWidget()
         self.variable_container_layout = QVBoxLayout(self.variable_container)
         self.variable_container_layout.setContentsMargins(6, 6, 6, 6)
@@ -501,14 +514,14 @@ class VisualizationStudioWidget(QWidget):
 
         self.y_columns_list = QListWidget()
         self.y_columns_list.setSelectionMode(QListWidget.MultiSelection)
-        self.y_columns_list.setMinimumHeight(120)
+        self.y_columns_list.setMinimumHeight(96)
         self.y_columns_list.itemSelectionChanged.connect(self.schedule_dataset_render)
         controls_layout.addWidget(QLabel("y-axis columns"), 3, 0, 1, 2)
         controls_layout.addWidget(self.y_columns_list, 4, 0, 1, 2)
 
         self.metric_columns_list = QListWidget()
         self.metric_columns_list.setSelectionMode(QListWidget.MultiSelection)
-        self.metric_columns_list.setMinimumHeight(120)
+        self.metric_columns_list.setMinimumHeight(96)
         self.metric_columns_list.itemSelectionChanged.connect(self.schedule_dataset_render)
         controls_layout.addWidget(QLabel("Metric columns"), 3, 2, 1, 2)
         controls_layout.addWidget(self.metric_columns_list, 4, 2, 1, 2)
@@ -521,7 +534,7 @@ class VisualizationStudioWidget(QWidget):
         splitter = QSplitter(Qt.Horizontal)
         splitter.setChildrenCollapsible(False)
         self.dataset_image = QLabel()
-        self.configure_preview_label(self.dataset_image, "Dataset graph previews update automatically here.", minimum_height=250)
+        self.configure_preview_label(self.dataset_image, "Dataset graph previews update automatically here.", minimum_height=220)
         splitter.addWidget(self.dataset_image)
 
         self.dataset_table_view = QTableView()
@@ -628,14 +641,14 @@ class VisualizationStudioWidget(QWidget):
         image_splitter = QSplitter(Qt.Horizontal)
         image_splitter.setChildrenCollapsible(False)
         self.distribution_image = QLabel()
-        self.configure_preview_label(self.distribution_image, "Distribution previews update automatically here.", minimum_height=240)
+        self.configure_preview_label(self.distribution_image, "Distribution previews update automatically here.", minimum_height=210)
         image_splitter.addWidget(self.distribution_image)
 
         self.distribution_scatter_image = QLabel()
         self.configure_preview_label(
             self.distribution_scatter_image,
             "Choose a secondary metric to preview gated scatter here.",
-            minimum_height=240,
+            minimum_height=210,
         )
         image_splitter.addWidget(self.distribution_scatter_image)
         image_splitter.setStretchFactor(0, 1)
@@ -647,6 +660,137 @@ class VisualizationStudioWidget(QWidget):
         self.distribution_table_view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.distribution_table_view.setModel(self.distribution_model)
         layout.addWidget(self.distribution_table_view, stretch=1)
+        return self.create_scroll_area(widget)
+
+    def build_python_tab(self) -> QWidget:
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setSpacing(10)
+        layout.setContentsMargins(0, 0, 0, 0)
+
+        source_group = QGroupBox("Base table and source filter")
+        source_layout = QGridLayout(source_group)
+        source_layout.setHorizontalSpacing(10)
+        source_layout.setVerticalSpacing(8)
+
+        self.python_source_combo = QComboBox()
+        self.python_source_combo.currentIndexChanged.connect(self.refresh_python_controls)
+        source_layout.addWidget(QLabel("Source table"), 0, 0)
+        source_layout.addWidget(self.python_source_combo, 1, 0, 1, 2)
+
+        self.python_row_limit_spin = QSpinBox()
+        self.python_row_limit_spin.setRange(25, 10000)
+        self.python_row_limit_spin.setValue(2000)
+        self.python_row_limit_spin.valueChanged.connect(self.refresh_python_source_preview)
+        source_layout.addWidget(QLabel("Rows to include"), 0, 2)
+        source_layout.addWidget(self.python_row_limit_spin, 1, 2)
+
+        self.python_filter_column_combo = QComboBox()
+        self.python_filter_column_combo.currentIndexChanged.connect(self.refresh_python_controls)
+        source_layout.addWidget(QLabel("Filter column"), 2, 0)
+        source_layout.addWidget(self.python_filter_column_combo, 3, 0)
+
+        self.python_filter_operator_combo = QComboBox()
+        self.python_filter_operator_combo.addItems(FILTER_OPERATORS)
+        self.python_filter_operator_combo.currentIndexChanged.connect(self.refresh_python_source_preview)
+        source_layout.addWidget(QLabel("Operator"), 2, 1)
+        source_layout.addWidget(self.python_filter_operator_combo, 3, 1)
+
+        self.python_filter_value_edit = QPlainTextEdit()
+        self.python_filter_value_edit.setPlaceholderText("Optional filter value")
+        self.python_filter_value_edit.setMaximumHeight(42)
+        self.python_filter_value_edit.textChanged.connect(self.refresh_python_source_preview)
+        source_layout.addWidget(QLabel("Value"), 2, 2)
+        source_layout.addWidget(self.python_filter_value_edit, 3, 2)
+        layout.addWidget(source_group)
+
+        self.python_source_info_label = QLabel("Choose a source table to seed the Python workspace.")
+        self.python_source_info_label.setWordWrap(True)
+        layout.addWidget(self.python_source_info_label)
+
+        aids_group = QGroupBox("Application aids")
+        aids_layout = QVBoxLayout(aids_group)
+        self.python_help_label = QLabel(
+            "The workbench exposes `df`, `catalog`, `predictions`, and vote shortcuts like `track_votes` whenever they are available."
+        )
+        self.python_help_label.setWordWrap(True)
+        aids_layout.addWidget(self.python_help_label)
+
+        quick_insert_row = QHBoxLayout()
+        for label, snippet in (
+            ("track_votes", "track_votes"),
+            ("cascade_votes", "cascade_votes"),
+            ("track_ratio", "track_ratio"),
+            ("vote_margin", "vote_margin"),
+            ("df.head()", "df.head()"),
+        ):
+            button = QPushButton(label)
+            button.clicked.connect(lambda _checked=False, snippet=snippet: self.insert_python_text(snippet))
+            quick_insert_row.addWidget(button)
+        quick_insert_row.addStretch(1)
+        aids_layout.addLayout(quick_insert_row)
+
+        snippet_row = QHBoxLayout()
+        self.python_snippet_combo = QComboBox()
+        self.python_snippet_combo.addItems(WORKBENCH_SNIPPETS.keys())
+        snippet_row.addWidget(self.python_snippet_combo, stretch=1)
+
+        insert_snippet_button = QPushButton("Insert snippet")
+        insert_snippet_button.clicked.connect(self.insert_selected_python_snippet)
+        snippet_row.addWidget(insert_snippet_button)
+
+        reset_python_button = QPushButton("Load starter")
+        reset_python_button.clicked.connect(self.reset_python_editor)
+        snippet_row.addWidget(reset_python_button)
+        aids_layout.addLayout(snippet_row)
+        layout.addWidget(aids_group)
+
+        self.python_editor = QPlainTextEdit()
+        self.python_editor.setPlainText(WORKBENCH_STARTER_CODE)
+        self.python_editor.setMinimumHeight(220)
+        layout.addWidget(self.python_editor, stretch=1)
+
+        action_row = QHBoxLayout()
+        self.python_run_button = QPushButton("Run code")
+        self.python_run_button.clicked.connect(self.run_python_code)
+        action_row.addWidget(self.python_run_button)
+        action_row.addStretch(1)
+        layout.addLayout(action_row)
+
+        self.python_status_label = QLabel("Run code to preview filtered tables, summaries, or ad hoc calculations.")
+        self.python_status_label.setWordWrap(True)
+        layout.addWidget(self.python_status_label)
+
+        self.python_output_box = QTextEdit()
+        self.python_output_box.setReadOnly(True)
+        self.python_output_box.setMinimumHeight(140)
+        self.python_output_box.setPlaceholderText("print(...) output, result summaries, and tracebacks will appear here.")
+        layout.addWidget(self.python_output_box)
+
+        table_splitter = QSplitter(Qt.Horizontal)
+        table_splitter.setChildrenCollapsible(False)
+
+        source_preview_group = QGroupBox("Selected source preview")
+        source_preview_layout = QVBoxLayout(source_preview_group)
+        self.python_source_table_view = QTableView()
+        self.python_source_table_view.setModel(self.python_source_model)
+        self.python_source_table_view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        source_preview_layout.addWidget(self.python_source_table_view)
+        table_splitter.addWidget(source_preview_group)
+
+        result_preview_group = QGroupBox("Result preview")
+        result_preview_layout = QVBoxLayout(result_preview_group)
+        self.python_result_table_view = QTableView()
+        self.python_result_table_view.setModel(self.python_result_model)
+        self.python_result_table_view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        result_preview_layout.addWidget(self.python_result_table_view)
+        table_splitter.addWidget(result_preview_group)
+
+        table_splitter.setStretchFactor(0, 1)
+        table_splitter.setStretchFactor(1, 1)
+        table_splitter.setSizes([520, 520])
+        layout.addWidget(table_splitter, stretch=1)
+
         return self.create_scroll_area(widget)
 
     def set_workspace(self, workspace: Any | None, catalog_bundle: CatalogBundle) -> None:
@@ -829,9 +973,11 @@ class VisualizationStudioWidget(QWidget):
         self.populate_source_combo(self.formula_source_combo)
         self.populate_source_combo(self.dataset_source_combo)
         self.populate_source_combo(self.distribution_source_combo)
+        self.populate_source_combo(self.python_source_combo)
         self.refresh_formula_source_controls()
         self.refresh_dataset_controls()
         self.refresh_distribution_controls()
+        self.refresh_python_controls()
 
     def populate_source_combo(self, combo: QComboBox) -> None:
         current = combo.currentText()
@@ -971,6 +1117,92 @@ class VisualizationStudioWidget(QWidget):
         self.distribution_model.set_frame(frame.head(200))
         self.distribution_table_view.resizeColumnsToContents()
         self.schedule_distribution_render()
+
+    def active_python_frame(self) -> pd.DataFrame:
+        source_name = self.python_source_combo.currentText()
+        frame = self.graph_sources.get(source_name, pd.DataFrame()).copy()
+        if frame.empty:
+            self.python_source_info_label.setText("Choose a source table to seed the Python workspace.")
+            return frame
+        if len(frame) > self.python_row_limit_spin.value():
+            frame = frame.head(self.python_row_limit_spin.value()).copy()
+        filter_column = self.python_filter_column_combo.currentText()
+        operator = self.python_filter_operator_combo.currentText()
+        filter_value = self.python_filter_value_edit.toPlainText()
+        filtered, warning = apply_dataframe_filter(frame, filter_column, operator, filter_value)
+        self.python_source_info_label.setText(
+            warning or f"{len(filtered)} rows are ready as `df` from {source_name}."
+        )
+        return filtered
+
+    def refresh_python_controls(self) -> None:
+        source_name = self.python_source_combo.currentText()
+        frame = self.graph_sources.get(source_name, pd.DataFrame())
+        columns = frame.columns.tolist()
+        current = self.python_filter_column_combo.currentText()
+        self.python_filter_column_combo.blockSignals(True)
+        self.python_filter_column_combo.clear()
+        self.python_filter_column_combo.addItems([""] + columns)
+        self.python_filter_column_combo.blockSignals(False)
+        if current:
+            index = self.python_filter_column_combo.findText(current)
+            if index >= 0:
+                self.python_filter_column_combo.setCurrentIndex(index)
+        self.refresh_python_source_preview()
+
+    def refresh_python_source_preview(self) -> None:
+        frame = self.active_python_frame()
+        self.python_source_model.set_frame(frame.head(200))
+        self.python_source_table_view.resizeColumnsToContents()
+        self.refresh_python_help_label(frame)
+
+    def refresh_python_help_label(self, active_frame: pd.DataFrame | None = None) -> None:
+        frame = active_frame if active_frame is not None else self.active_python_frame()
+        available_shortcuts = [
+            column
+            for column in WORKBENCH_COLUMN_SHORTCUTS
+            if column in frame.columns
+        ]
+        shortcut_text = ", ".join(f"`{column}`" for column in available_shortcuts) or "no vote shortcuts on this table yet"
+        self.python_help_label.setText(
+            "Ready variables: `df`, `source_df`, `catalog`, `predictions`, `vote_context`, `sources`, `source(name)`, `pd`, `np`, `plt`."
+            f" Shortcuts from the selected data: {shortcut_text}. The full vote context is always available through `vote_context`."
+            " Assign to `result` or `preview_df`, or leave an expression on the last line."
+        )
+
+    def insert_python_text(self, text: str) -> None:
+        cursor = self.python_editor.textCursor()
+        cursor.insertText(text)
+        self.python_editor.setFocus()
+
+    def insert_selected_python_snippet(self) -> None:
+        snippet = WORKBENCH_SNIPPETS.get(self.python_snippet_combo.currentText(), "")
+        self.insert_python_text(snippet)
+
+    def reset_python_editor(self) -> None:
+        self.python_editor.setPlainText(WORKBENCH_STARTER_CODE)
+
+    def run_python_code(self) -> None:
+        active_frame = self.active_python_frame()
+        namespace = build_workbench_namespace(
+            self.graph_sources,
+            self.catalog_bundle,
+            self.python_source_combo.currentText(),
+            active_frame,
+        )
+        execution = run_workbench_code(self.python_editor.toPlainText(), namespace)
+
+        output_parts = [execution.result_summary]
+        if execution.stdout:
+            output_parts.extend(["", execution.stdout])
+        if execution.error_text:
+            output_parts.extend(["", execution.error_text])
+        self.python_output_box.setPlainText("\n".join(part for part in output_parts if part))
+        self.python_status_label.setText(
+            execution.result_summary if not execution.error_text else "Execution stopped with an error. See the output panel for details."
+        )
+        self.python_result_model.set_frame(execution.preview_frame)
+        self.python_result_table_view.resizeColumnsToContents()
 
     def refresh_distribution_controls(self) -> None:
         source_name = self.distribution_source_combo.currentText()

@@ -6,3 +6,4 @@ openpyxl
 jupyter
 packaging
 PySide6
+pytest
